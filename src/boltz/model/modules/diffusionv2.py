@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from math import sqrt
 
 import numpy as np
@@ -212,6 +213,25 @@ class DiffusionModule(Module):
         return r_update
 
 
+_MPS_SCORE_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
+
+
+def _mps_score_autocast_dtype(device: torch.device):
+    """Experimental: BOLTZ_MPS_DIFFUSION_DTYPE=fp16|bf16 autocasts the score network on MPS.
+
+    The sampler's coordinate updates stay in fp32 either way.
+    """
+    if device.type != "mps":
+        return None
+    value = os.environ.get("BOLTZ_MPS_DIFFUSION_DTYPE", "").strip().lower()
+    if value in ("", "fp32", "32", "off"):
+        return None
+    if value not in _MPS_SCORE_DTYPES:
+        msg = f"BOLTZ_MPS_DIFFUSION_DTYPE={value!r} must be fp16, bf16 or fp32"
+        raise ValueError(msg)
+    return _MPS_SCORE_DTYPES[value]
+
+
 class AtomDiffusion(Module):
     def __init__(
         self,
@@ -298,11 +318,18 @@ class AtomDiffusion(Module):
 
         padded_sigma = rearrange(sigma, "b -> b 1 1")
 
-        r_update = self.score_model(
-            r_noisy=self.c_in(padded_sigma) * noised_atom_coords,
-            times=self.c_noise(sigma),
-            **network_condition_kwargs,
-        )
+        score_dtype = _mps_score_autocast_dtype(noised_atom_coords.device)
+        with torch.autocast(
+            noised_atom_coords.device.type,
+            dtype=score_dtype or torch.float32,
+            enabled=score_dtype is not None,
+        ):
+            r_update = self.score_model(
+                r_noisy=self.c_in(padded_sigma) * noised_atom_coords,
+                times=self.c_noise(sigma),
+                **network_condition_kwargs,
+            )
+        r_update = r_update.float()
 
         denoised_coords = (
             self.c_skip(padded_sigma) * noised_atom_coords

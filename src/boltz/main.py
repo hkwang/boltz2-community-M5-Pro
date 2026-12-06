@@ -119,6 +119,21 @@ def _available_cpu_count() -> int:
         return os.cpu_count() or 1
 
 
+MPS_PRECISIONS = {"32": 32, "bf16-mixed": "bf16-mixed", "16-mixed": "16-mixed"}
+
+
+def _mps_precision():
+    """Lightning precision on MPS from BOLTZ_MPS_PRECISION (default fp32)."""
+    value = os.environ.get("BOLTZ_MPS_PRECISION", "32").strip().lower()
+    if value not in MPS_PRECISIONS:
+        msg = (
+            f"BOLTZ_MPS_PRECISION={value!r} is not one of "
+            f"{', '.join(MPS_PRECISIONS)}."
+        )
+        raise click.BadParameter(msg)
+    return MPS_PRECISIONS[value]
+
+
 def _in_process_loading(num_workers: int, num_records: int, batch_size: int) -> bool:
     """Whether to load the only prediction batch in the main process.
 
@@ -1741,8 +1756,11 @@ def predict(  # noqa: C901, PLR0915, PLR0912
         write_embeddings=write_embeddings,
     )
 
-    # MPS and CPU do not support bf16-mixed
-    if accelerator in ("mps", "cpu"):
+    # CPU does not support bf16-mixed. MPS defaults to fp32; BOLTZ_MPS_PRECISION
+    # opts in to the CUDA path's bf16-mixed autocast (or 16-mixed) on MPS.
+    if accelerator == "mps":
+        precision = _mps_precision()
+    elif accelerator == "cpu":
         precision = 32
     elif model == "boltz1":
         precision = 32
