@@ -21,6 +21,13 @@ DEVICES = [
             pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
         ],
     ),
+    pytest.param(
+        "mps",
+        marks=[
+            pytest.mark.mps,
+            pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
+        ],
+    ),
 ]
 
 
@@ -85,7 +92,7 @@ def _case(device, batch=1):
 
 def _probe(monkeypatch, device):
     # CPU cases test the real eager modules with an explicit admission mock.
-    # CUDA cases keep the production admission predicate intact.
+    # CUDA and MPS cases keep the production admission predicate intact.
     monkeypatch.setenv("BOLTZ_DENOISER_CACHE", "on")
     if device == "cpu":
         monkeypatch.setattr(
@@ -112,14 +119,19 @@ def _probe(monkeypatch, device):
 def _state(device):
     return (
         torch.get_rng_state(),
-        torch.cuda.get_rng_state() if device == "cuda" else None,
+        torch.cuda.get_rng_state()
+        if device == "cuda"
+        else torch.mps.get_rng_state()
+        if device == "mps"
+        else None,
+        device,
     )
 
 
 def _restore(state):
     torch.set_rng_state(state[0])
     if state[1] is not None:
-        torch.cuda.set_rng_state(state[1])
+        (torch.cuda if state[2] == "cuda" else torch.mps).set_rng_state(state[1])
 
 
 def _assert_state(left, right):
@@ -562,3 +574,21 @@ def test_sampler_partial_budget_parity(monkeypatch, device):
     assert torch.equal(actual["sample_atom_coords"], baseline["sample_atom_coords"])
     assert seen[0].hits > 0 and seen[0].declines > 0 and seen[0].declined_calls > 0
     assert seen[0].peak_bytes <= 2048
+
+
+@pytest.mark.parametrize(
+    ("tensor", "expected"),
+    [
+        (SimpleNamespace(is_cuda=False, is_mps=True), True),
+        (SimpleNamespace(is_cuda=False, is_mps=False), False),
+    ],
+)
+def test_sampler_admission_devices(monkeypatch, tensor, expected):
+    seen = []
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(
+        torch, "is_autocast_enabled", lambda device: seen.append(device) or False
+    )
+    with torch.no_grad():
+        assert caching._eligible(SimpleNamespace(training=False), tensor) is expected
+    assert seen == (["mps"] if expected else [])

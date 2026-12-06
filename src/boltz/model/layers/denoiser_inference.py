@@ -25,13 +25,18 @@ def cache_enabled():
 def _eligible(module, x):
     if torch.compiler.is_compiling():
         return False
+    if getattr(x, "is_cuda", False):
+        device = "cuda"
+    elif getattr(x, "is_mps", False):
+        device = "mps"
+    else:
+        return False
     return (
         not module.training
         and not torch.is_grad_enabled()
-        and x.is_cuda
         and (
-            not torch.is_autocast_enabled("cuda")
-            or torch.get_autocast_dtype("cuda") == torch.bfloat16
+            not torch.is_autocast_enabled(device)
+            or torch.get_autocast_dtype(device) == torch.bfloat16
         )
     )
 
