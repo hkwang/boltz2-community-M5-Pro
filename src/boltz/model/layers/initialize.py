@@ -16,6 +16,9 @@
 # limitations under the License.
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import numpy as np
 import torch
@@ -44,7 +47,33 @@ def _calculate_fan(linear_weight_shape, fan="fan_in"):
     return f
 
 
+# While set, trunc_normal_init_ leaves weights untouched. Drawing them with
+# scipy's truncnorm takes several seconds for a full Boltz-2 model, and a
+# strict checkpoint load then overwrites every one of them.
+_skip_trunc_normal_init: ContextVar[bool] = ContextVar(
+    "boltz_skip_trunc_normal_init", default=False
+)
+
+
+@contextmanager
+def skip_trunc_normal_init() -> Iterator[None]:
+    """Skip truncated-normal weight draws while building a model to be loaded.
+
+    Only for constructing a model whose parameters are all about to be
+    replaced by a strict ``load_state_dict`` (e.g. ``load_from_checkpoint``
+    with ``strict=True``). The skipped draws use NumPy's global RNG, so the
+    torch RNG stream, and hence seeded inference, is unchanged.
+    """
+    token = _skip_trunc_normal_init.set(True)
+    try:
+        yield
+    finally:
+        _skip_trunc_normal_init.reset(token)
+
+
 def trunc_normal_init_(weights, scale=1.0, fan="fan_in"):
+    if _skip_trunc_normal_init.get():
+        return
     shape = weights.shape
     f = _calculate_fan(shape, fan)
     scale = scale / max(1, f)

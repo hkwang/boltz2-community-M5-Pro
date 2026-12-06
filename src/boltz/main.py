@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import pickle
 import platform
@@ -116,6 +117,17 @@ def _available_cpu_count() -> int:
         return len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         return os.cpu_count() or 1
+
+
+def _in_process_loading(num_workers: int, num_records: int, batch_size: int) -> bool:
+    """Whether to load the only prediction batch in the main process.
+
+    With a single batch there is nothing for DataLoader workers to overlap
+    with, yet starting them and joining them at teardown (PyTorch waits up to
+    5 s per worker) costs several seconds. The data module then replays worker
+    0's RNG seeding, so predictions are unchanged.
+    """
+    return num_workers > 0 and math.ceil(num_records / max(batch_size, 1)) <= 1
 
 
 def _resolve_affinity_max_parallel_samples(
@@ -1455,6 +1467,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
         PredictionError,
     )
     from boltz.model.models.boltz1 import Boltz1
+    from boltz.model.layers.initialize import skip_trunc_normal_init
     from boltz.model.models.boltz2 import Boltz2
 
     # PyTorch 2.6+ defaults torch.load to weights_only=True, which rejects
@@ -1789,12 +1802,16 @@ def predict(  # noqa: C901, PLR0915, PLR0912
 
         # Create data module
         if model == "boltz2":
+            in_process = _in_process_loading(
+                num_workers, len(processed.manifest.records), batch_size
+            )
             data_module = Boltz2InferenceDataModule(
                 manifest=processed.manifest,
                 target_dir=processed.targets_dir,
                 msa_dir=processed.msa_dir,
                 mol_dir=mol_dir,
-                num_workers=num_workers,
+                num_workers=0 if in_process else num_workers,
+                in_process_as_worker=in_process,
                 batch_size=batch_size,
                 constraints_dir=processed.constraints_dir,
                 template_dir=processed.template_dir,
@@ -1842,19 +1859,20 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             _validate_checkpoint_for_load(checkpoint, "Boltz-2 weights")
         else:
             _validate_checkpoint_for_load(checkpoint, "Boltz-1 weights")
-        model_module = model_cls.load_from_checkpoint(
-            checkpoint,
-            strict=True,
-            predict_args=predict_args,
-            map_location=map_location,
-            diffusion_process_args=asdict(diffusion_params),
-            ema=False,
-            use_kernels=not no_kernels,
-            use_flash_attn=flash_attn,
-            pairformer_args=asdict(pairformer_args),
-            msa_args=asdict(msa_args),
-            steering_args=asdict(steering_args),
-        )
+        with skip_trunc_normal_init():  # strict load overwrites every weight
+            model_module = model_cls.load_from_checkpoint(
+                checkpoint,
+                strict=True,
+                predict_args=predict_args,
+                map_location=map_location,
+                diffusion_process_args=asdict(diffusion_params),
+                ema=False,
+                use_kernels=not no_kernels,
+                use_flash_attn=flash_attn,
+                pairformer_args=asdict(pairformer_args),
+                msa_args=asdict(msa_args),
+                steering_args=asdict(steering_args),
+            )
         model_module.eval()
 
         # Compute structure predictions
@@ -1915,12 +1933,16 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             output_dir=out_dir / "predictions",
         )
 
+        in_process = _in_process_loading(
+            num_workers, len(manifest_filtered.records), 1
+        )
         data_module = Boltz2InferenceDataModule(
             manifest=manifest_filtered,
             target_dir=out_dir / "predictions",
             msa_dir=processed.msa_dir,
             mol_dir=mol_dir,
-            num_workers=num_workers,
+            num_workers=0 if in_process else num_workers,
+            in_process_as_worker=in_process,
             # Keep affinity single-record until the batched affinity path is audited.
             batch_size=1,
             constraints_dir=processed.constraints_dir,
@@ -1954,18 +1976,19 @@ def predict(  # noqa: C901, PLR0915, PLR0912
         _validate_checkpoint_for_load(
             affinity_checkpoint, "Boltz-2 affinity weights"
         )
-        model_module = Boltz2.load_from_checkpoint(
-            affinity_checkpoint,
-            strict=True,
-            predict_args=predict_affinity_args,
-            map_location=map_location,
-            diffusion_process_args=asdict(diffusion_params),
-            ema=False,
-            pairformer_args=asdict(pairformer_args),
-            msa_args=asdict(msa_args),
-            steering_args=asdict(steering_args),
-            affinity_mw_correction=affinity_mw_correction,
-        )
+        with skip_trunc_normal_init():  # strict load overwrites every weight
+            model_module = Boltz2.load_from_checkpoint(
+                affinity_checkpoint,
+                strict=True,
+                predict_args=predict_affinity_args,
+                map_location=map_location,
+                diffusion_process_args=asdict(diffusion_params),
+                ema=False,
+                pairformer_args=asdict(pairformer_args),
+                msa_args=asdict(msa_args),
+                steering_args=asdict(steering_args),
+                affinity_mw_correction=affinity_mw_correction,
+            )
         model_module.eval()
 
         trainer = create_trainer(pred_writer, len(manifest_filtered.records))

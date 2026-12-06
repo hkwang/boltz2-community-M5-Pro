@@ -1,4 +1,7 @@
 import pickle
+import random as py_random
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -304,6 +307,89 @@ class PredictionDataset(torch.utils.data.Dataset):
         return len(self.manifest.records)
 
 
+@contextmanager
+def _worker_rng_scope(states: dict) -> Iterator[None]:
+    """Swap the process-global CPU RNGs for a DataLoader worker's, then restore.
+
+    ``states`` holds the worker's Python, NumPy and CPU torch RNG states and is
+    updated on exit, so successive items continue the worker's streams.
+    Accelerator generators (e.g. MPS/CUDA) are never touched.
+    """
+    saved = (py_random.getstate(), np.random.get_state(), torch.random.get_rng_state())
+    py_random.setstate(states["python"])
+    np.random.set_state(states["numpy"])
+    torch.random.set_rng_state(states["torch"])
+    try:
+        yield
+    finally:
+        states["python"] = py_random.getstate()
+        states["numpy"] = np.random.get_state()
+        states["torch"] = torch.random.get_rng_state()
+        py_random.setstate(saved[0])
+        np.random.set_state(saved[1])
+        torch.random.set_rng_state(saved[2])
+
+
+def _worker_zero_rng_states(base_seed: int) -> dict:
+    """RNG states that torch's DataLoader gives worker 0 for ``base_seed``."""
+    from torch.utils.data._utils.worker import _generate_state
+
+    saved = (py_random.getstate(), np.random.get_state(), torch.random.get_rng_state())
+    try:
+        # Mirrors torch.utils.data._utils.worker._worker_loop (worker_id=0),
+        # except that only the CPU torch generator is seeded.
+        py_random.seed(base_seed)
+        torch.random.default_generator.manual_seed(base_seed)
+        np.random.seed(_generate_state(base_seed, 0))
+        return {
+            "python": py_random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch": torch.random.get_rng_state(),
+        }
+    finally:
+        py_random.setstate(saved[0])
+        np.random.set_state(saved[1])
+        torch.random.set_rng_state(saved[2])
+
+
+class _AsWorkerZeroDataset(torch.utils.data.Dataset):
+    """Load items in the main process with DataLoader worker 0's RNG streams.
+
+    Featurization draws from the global RNGs (e.g. reference-conformer
+    augmentation), which a worker seeds from the loader's base seed. Replaying
+    that seeding keeps predictions identical to a one-batch run that used
+    worker processes, without paying for worker start-up and shutdown.
+    """
+
+    def __init__(self, dataset: torch.utils.data.Dataset) -> None:
+        self.dataset = dataset
+        self._states: Optional[dict] = None
+
+    def start_epoch(self, base_seed: int) -> None:
+        self._states = _worker_zero_rng_states(base_seed)
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, idx: int) -> dict:
+        if self._states is None:
+            msg = "_AsWorkerZeroDataset must be iterated through _AsWorkerZeroLoader"
+            raise RuntimeError(msg)
+        with _worker_rng_scope(self._states):
+            return self.dataset[idx]
+
+
+class _AsWorkerZeroLoader(DataLoader):
+    """Single-process DataLoader that seeds its dataset like worker 0."""
+
+    def _get_iterator(self):  # noqa: ANN202
+        iterator = super()._get_iterator()
+        # Every iterator draws _base_seed from the CPU torch RNG, with or
+        # without workers, so the main RNG stream matches a worker run too.
+        self.dataset.start_epoch(iterator._base_seed)  # noqa: SLF001
+        return iterator
+
+
 class Boltz2InferenceDataModule(pl.LightningDataModule):
     """DataModule for Boltz2 inference."""
 
@@ -321,6 +407,7 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
         override_method: Optional[str] = None,
         affinity: bool = False,
         pin_memory: bool = True,
+        in_process_as_worker: bool = False,
     ) -> None:
         """Initialize the DataModule.
 
@@ -348,9 +435,16 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
             The method to override.
         pin_memory : bool
             Whether to use pinned memory for DataLoader.
+        in_process_as_worker : bool
+            Load in the main process (``num_workers`` must be 0) but with the
+            RNG seeding a DataLoader worker would use. For a single batch this
+            reproduces a worker run exactly while skipping worker start-up and
+            shutdown.
 
         """
         super().__init__()
+        if in_process_as_worker and num_workers != 0:
+            raise ValueError("in_process_as_worker requires num_workers=0.")
         if affinity and batch_size != 1:
             raise ValueError("Affinity inference only supports batch_size=1.")
         self.num_workers = num_workers
@@ -365,6 +459,7 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
         self.override_method = override_method
         self.affinity = affinity
         self.pin_memory = pin_memory
+        self.in_process_as_worker = in_process_as_worker
 
     def predict_dataloader(self) -> DataLoader:
         """Get the training dataloader.
@@ -386,7 +481,11 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
             override_method=self.override_method,
             affinity=self.affinity,
         )
-        return DataLoader(
+        loader_cls = DataLoader
+        if self.in_process_as_worker:
+            dataset = _AsWorkerZeroDataset(dataset)
+            loader_cls = _AsWorkerZeroLoader
+        return loader_cls(
             dataset,
             batch_size=self.batch_size,
             num_workers=self.num_workers,
