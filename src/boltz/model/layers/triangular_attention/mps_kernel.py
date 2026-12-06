@@ -71,7 +71,7 @@ template [[host_name("bias_prep_bf16")]] kernel void bias_prep<bfloat>(device co
 //            4..7 q strides (b,i,h,j), 8..11 k, 12..15 v, 16..19 out   [unit stride on d]
 // tb: fp32 [B,H,J,TJ] (x log2 e), mb: fp32 [B,I,TJ] (x log2 e)
 // ---------------------------------------------------------------------------------------------
-template <typename T, typename MT, int NSG, int BK, bool DB>
+template <typename T, typename MT, int NSG, int BK, bool DB, int D = 32, bool GATE = false>
 kernel void tri_attn(
     device const T* q [[buffer(0)]],
     device const T* k [[buffer(1)]],
@@ -80,13 +80,14 @@ kernel void tri_attn(
     device const float* tb [[buffer(4)]],
     device T* out [[buffer(5)]],
     constant long* P [[buffer(6)]],
+    device const T* g [[buffer(7)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort tid [[thread_index_in_threadgroup]])
 {
     constexpr float LOG2E = 1.4426950408889634f;
-    constexpr int D = 32;
+    constexpr int NC = D / 8;                 // 8-wide column fragments per head
     constexpr int NT = NSG * 32;
     constexpr int BQ = NSG * 8;
     constexpr int PAD = 16 / sizeof(MT);
@@ -136,10 +137,10 @@ kernel void tri_attn(
     const short fm = (qid & 4) + ((lane / 2) % 4);
     const short fn = (qid & 2) * 2 + (lane % 2) * 2;
 
-    simdgroup_matrix<MT, 8, 8> Qf[4];
-    simdgroup_float8x8 O[4];
+    simdgroup_matrix<MT, 8, 8> Qf[NC];
+    simdgroup_float8x8 O[NC];
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < NC; ++c) {
         simdgroup_load(Qf[c], smem + (sg * 8) * LD + c * 8, LD);
         O[c] = simdgroup_float8x8(0.0f);
     }
@@ -208,7 +209,7 @@ kernel void tri_attn(
                 S[kt] = simdgroup_float8x8(0.0f);
                 {
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
+                    for (int c = 0; c < NC; ++c) {
                         simdgroup_matrix<MT, 8, 8> Kt;
                         simdgroup_load(Kt, Ks + c * 8 * LDT + kt * 8, LDT);
                         simdgroup_multiply_accumulate(S[kt], Qf[c], Kt, S[kt]);
@@ -250,7 +251,7 @@ kernel void tri_attn(
             l_i = l_i * fac + rsum;
             m_i = m_new;
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
+            for (int c = 0; c < NC; ++c) {
                 thread auto& oe = O[c].thread_elements();
                 oe[0] *= fac;
                 oe[1] *= fac;
@@ -259,7 +260,7 @@ kernel void tri_attn(
             for (int kt = 0; kt < NKT; ++kt) {
                 {
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
+                    for (int c = 0; c < NC; ++c) {
                         simdgroup_matrix<MT, 8, 8> Vt;
                         simdgroup_load(Vt, Vs + kt * 8 * LD + c * 8, LD);
                         simdgroup_multiply_accumulate(O[c], Pm[kt], Vt, O[c]);
@@ -283,9 +284,15 @@ kernel void tri_attn(
         const float inv = 1.0f / l_i;
         device T* orow = op + row * soj + fn;
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
+        for (int c = 0; c < NC; ++c) {
             thread auto& oe = O[c].thread_elements();
-            *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(oe[0] * inv), T(oe[1] * inv));
+            float o0 = oe[0] * inv, o1 = oe[1] * inv;
+            if (GATE) {  // out *= sigmoid(g), g strided like q: P[20..23] (b,i,h,j)
+                device const T* gp = g + b * P[20] + i * P[21] + h * P[22] + row * P[23] + fn + c * 8;
+                o0 /= 1.0f + exp(-float(gp[0]));
+                o1 /= 1.0f + exp(-float(gp[1]));
+            }
+            *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(o0), T(o1));
         }
     }
 }
@@ -294,7 +301,16 @@ kernel void tri_attn(
 template [[host_name("tri_attn_" TN "_" MTN "_" #NSG "_" #BK "_" #DB)]] \
 kernel void tri_attn<T, MT, NSG, BK, DB>( \
     device const T*, device const T*, device const T*, device const float*, device const float*, \
-    device T*, constant long*, uint3, ushort, ushort, ushort);
+    device T*, constant long*, device const T*, uint3, ushort, ushort, ushort);
+
+// Token (single-row) attention with head dim 48 and a fused sigmoid output gate.
+#define INST_TOK(TN, T, MTN, MT, D) INST_TOKC(TN, T, MTN, MT, D, 4, 16) INST_TOKC(TN, T, MTN, MT, D, 2, 16) \
+    INST_TOKC(TN, T, MTN, MT, D, 1, 16) INST_TOKC(TN, T, MTN, MT, D, 2, 32) INST_TOKC(TN, T, MTN, MT, D, 4, 32)
+#define INST_TOKC(TN, T, MTN, MT, D, NSG, BK) \
+template [[host_name("tok_attn_" TN "_" MTN "_" #D "_" #NSG "_" #BK)]] \
+kernel void tri_attn<T, MT, NSG, BK, false, D, true>( \
+    device const T*, device const T*, device const T*, device const float*, device const float*, \
+    device T*, constant long*, device const T*, uint3, ushort, ushort, ushort);
 
 #define INST_CFGS(TN, T, MTN, MT) \
 INST(TN, T, MTN, MT, 4, 16, 0) \
@@ -309,6 +325,10 @@ INST_CFGS("bf16", bfloat, "bf16", bfloat)
 INST_CFGS("f16", half, "f16", half)
 INST("bf16", bfloat, "f32", float, 4, 16, 0)
 INST("f16", half, "f32", float, 4, 16, 0)
+INST_TOK("f16", half, "f32", float, 48)
+INST_TOK("f16", half, "f16", half, 48)
+INST_TOK("f32", float, "f32", float, 48)
+INST_TOK("bf16", bfloat, "f32", float, 48)
 """
 
 _LIB = None
@@ -388,7 +408,50 @@ def tri_attention_fused(q, k, v, mask_bias, tri_bias, cfg=None, out_layout="jh")
     bq = nsg * 8
     nqb = (J + bq - 1) // bq
     fn = getattr(_lib(), f"tri_attn_{_DT[dt]}_{mt}_{nsg}_{bk}_{int(db)}")
-    fn(q, k, v, mb, tb, out, P, threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
+    fn(q, k, v, mb, tb, out, P, q, threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
+    return out
+
+
+def prep_token_bias(bias, mask_bias, block=32):
+    """Timestep-invariant inputs of token_attention, built once per sampling run.
+
+    bias:      [L, B, H, N, N] per-layer pair bias (any float dtype / strides)
+    mask_bias: [B, N] additive key mask (e.g. -inf * (1 - mask))
+    Returns (tb fp32 [L, B, H, N, Np], mb fp32 [B, 1, Np]), x log2(e), keys zero padded to Np.
+    """
+    L, B, H, N, _ = bias.shape
+    Np = (N + block - 1) // block * block
+    tb = bias.new_zeros((L, B, H, N, Np), dtype=torch.float32)
+    tb[..., :N] = bias.float() * _LOG2E
+    mb = mask_bias.new_zeros((B, 1, Np), dtype=torch.float32)
+    mb[:, 0, :N] = mask_bias.float() * _LOG2E
+    return tb.contiguous(), mb
+
+
+TOKEN_CFG = (4, 16)  # (simdgroups per threadgroup, key block); tb must be padded to the key block
+
+
+def token_attention(q, k, v, g, mb, tb, mt=None, cfg=None):
+    """sigmoid(g) * softmax(q.k^T + mask + bias) v for one transformer layer, as one kernel.
+
+    q, k, v, g: [B, N, H, D] views (unit stride on D, e.g. slices of a fused qkvg projection);
+    the attention scale must already be folded into q. mb, tb: one layer of prep_token_bias.
+    Returns a contiguous [B, N, H, D] tensor in q's dtype (fp32 softmax and accumulation).
+    """
+    B, N, H, D = q.shape
+    dt = q.dtype
+    if mt is None:
+        mt = "f32" if dt != torch.float16 else "f32"
+    Np = tb.shape[-1]
+    out = torch.empty((B, N, H, D), device=q.device, dtype=dt)
+    s4 = lambda t: [t.stride(0), 0, t.stride(2), t.stride(1)]  # (b, i, h, j)
+    P = [N, H, Np, 1] + s4(q) + s4(k) + s4(v) + s4(out) + s4(g)
+    nsg, bk = cfg or TOKEN_CFG
+    if Np % bk:
+        raise ValueError(f"bias key padding {Np} is not a multiple of the key block {bk}")
+    nqb = (N + 8 * nsg - 1) // (8 * nsg)
+    fn = getattr(_lib(), f"tok_attn_{_DT[dt]}_{mt}_{D}_{nsg}_{bk}")
+    fn(q, k, v, mb, tb, out, P, g, threads=(nqb * nsg * 32, H, B), group_size=(nsg * 32, 1, 1))
     return out
 
 
