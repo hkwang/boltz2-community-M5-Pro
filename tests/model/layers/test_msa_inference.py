@@ -11,6 +11,16 @@ from boltz.model.layers.outer_product_mean import OuterProductMean
 from boltz.model.layers.pair_averaging import PairWeightedAveraging
 from boltz.model.layers.transition import Transition
 
+
+@pytest.fixture(autouse=True)
+def _dense_outer_product_mean(monkeypatch):
+    """These tests exercise the chunked/dense OPM reuse machinery with small
+    MSAs, which would otherwise take the shallow-MSA reassociated path."""
+    import boltz.model.layers.outer_product_mean as opm
+
+    monkeypatch.setattr(opm, "SHALLOW_MSA_MAX_DEPTH", -1)
+
+
 DEVICES = [
     "cpu",
     pytest.param(

@@ -5,6 +5,13 @@ import boltz.model.layers.initialize as init
 from boltz.model.layers import msa_inference
 
 
+# For shallow MSAs (e.g. single-sequence inputs) it is cheaper to fold proj_o
+# into one side before contracting over (sequence, channel): ~0.69 vs
+# ~0.15 GFLOP per sequence plus a fixed ~20 GFLOP projection at 274 tokens,
+# and no [N, N, c_hidden**2] intermediate. The crossover is near 37 sequences.
+SHALLOW_MSA_MAX_DEPTH = 32
+
+
 class OuterProductMean(nn.Module):
     """Outer product mean layer."""
 
@@ -60,6 +67,9 @@ class OuterProductMean(nn.Module):
         b = self.proj_b(projected_m) * mask
         del projected_m
 
+        if not self.training and a.shape[1] <= SHALLOW_MSA_MAX_DEPTH:
+            return self._shallow_forward(a, b, raw_mask, m.dtype)
+
         # Compute outer product mean
         if chunk_size is not None and not self.training:
             out_dtype = m.dtype
@@ -114,3 +124,26 @@ class OuterProductMean(nn.Module):
             # Project to output
             z = self.proj_o(z.to(m))
             return z
+
+    def _shallow_forward(
+        self, a: Tensor, b: Tensor, raw_mask: Tensor, out_dtype: torch.dtype
+    ) -> Tensor:
+        """Reassociated outer product mean for few MSA rows (inference only).
+
+        out[i,j,e] = (sum_{s,c} a[s,i,c] * sum_d W[e,c,d] b[s,j,d]) / n[i,j] + bias,
+        the same function as the dense path up to floating-point reassociation.
+        """
+        B, S, N, C = a.shape
+        E = self.proj_o.out_features
+        with torch.autocast(a.device.type, enabled=False):
+            a = a.float()
+            w = self.proj_o.weight.float().view(E, C, C)  # [e, c, d]
+            bw = torch.einsum("bsjd,ecd->bscje", b.float(), w)  # [B, S, C, N, E]
+            out = torch.bmm(
+                a.permute(0, 2, 1, 3).reshape(B, N, S * C),
+                bw.reshape(B, S * C, N * E),
+            ).view(B, N, N, E)
+            mask = raw_mask.float()
+            num = torch.einsum("bsi,bsj->bij", mask, mask).clamp(min=1)
+            out = out / num.unsqueeze(-1) + self.proj_o.bias.float()
+        return out.to(out_dtype)
