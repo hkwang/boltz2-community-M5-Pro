@@ -8,6 +8,7 @@ from boltz.model.layers.outer_product_mean import OuterProductMean
 from boltz.model.layers.pair_averaging import PairWeightedAveraging
 from boltz.model.layers.pairformer import (
     PairformerNoSeqLayer,
+    compiled_layer_forward,
     PairformerNoSeqModule,
     get_dropout_mask,
 )
@@ -776,10 +777,19 @@ class MSALayer(nn.Module):
         z = z + self.outer_product_mean(m, msa_mask, chunk_size_outer_product)
 
         # Compute pairwise stack
-        z = self.pairformer_layer(
-            z, token_mask, chunk_size_tri_attn,
-            use_kernels=use_kernels, use_flash_attn=use_flash_attn,
-        )
+        compiled = None
+        if not self.training and not torch.is_grad_enabled():
+            compiled = compiled_layer_forward(PairformerNoSeqLayer, z.device)
+        if compiled is not None:
+            z = compiled(
+                self.pairformer_layer, z, token_mask, chunk_size_tri_attn,
+                use_kernels=use_kernels, use_flash_attn=use_flash_attn,
+            )
+        else:
+            z = self.pairformer_layer(
+                z, token_mask, chunk_size_tri_attn,
+                use_kernels=use_kernels, use_flash_attn=use_flash_attn,
+            )
 
         return z, m
 

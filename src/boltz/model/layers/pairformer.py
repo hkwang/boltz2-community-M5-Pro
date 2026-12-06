@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import torch
@@ -15,6 +16,34 @@ from boltz.model.layers.triangular_mult import (
     TriangleMultiplicationIncoming,
     TriangleMultiplicationOutgoing,
 )
+
+
+COMPILE_ENV_VAR = "BOLTZ_MPS_COMPILE"
+_compiled_forwards: dict = {}
+
+
+def compiled_layer_forward(layer_cls: type, device: torch.device):
+    """A torch.compile'd ``layer_cls.forward`` shared by all its instances, or None.
+
+    Experimental, opt-in with BOLTZ_MPS_COMPILE=1 on MPS (inference only).
+    Parameters are graph inputs, so one compiled graph serves every layer of
+    the same class and shapes; Inductor fuses the elementwise-heavy triangle
+    updates into Metal kernels. Metal allows 31 buffer arguments per kernel,
+    so fusion is capped below that.
+    """
+    if device.type != "mps":
+        return None
+    if os.environ.get(COMPILE_ENV_VAR, "0").strip().lower() not in ("1", "true", "on"):
+        return None
+    fn = _compiled_forwards.get(layer_cls)
+    if fn is None:
+        fn = torch.compile(
+            layer_cls.forward,
+            dynamic=False,
+            options={"max_fusion_unique_io_buffers": 24},
+        )
+        _compiled_forwards[layer_cls] = fn
+    return fn
 
 
 class PairformerLayer(nn.Module):
@@ -194,6 +223,9 @@ class PairformerModule(nn.Module):
         else:
             chunk_size_tri_attn = None
 
+        compiled = None
+        if not self.training and not torch.is_grad_enabled():
+            compiled = compiled_layer_forward(PairformerLayer, z.device)
         for layer in self.layers:
             if self.activation_checkpointing and self.training:
                 s, z = torch.utils.checkpoint.checkpoint(
@@ -207,6 +239,11 @@ class PairformerModule(nn.Module):
                     False,  # use_cuequiv_mul
                     False,  # use_cuequiv_attn
                     use_flash_attn,
+                )
+            elif compiled is not None:
+                s, z = compiled(
+                    layer, s, z, mask, pair_mask, chunk_size_tri_attn,
+                    use_kernels, False, False, use_flash_attn,
                 )
             else:
                 s, z = layer(

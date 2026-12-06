@@ -10,6 +10,7 @@ from torch.nn import (
     Sequential,
 )
 
+from boltz.model.layers import fused_diffusion_transformer
 from boltz.model.layers.attentionv2 import AttentionPairBias
 from boltz.model.modules.utils import LinearNoBias, SwiGLU, default
 
@@ -113,6 +114,19 @@ class DiffusionTransformer(Module):
         multiplicity=1,
         conditioning_cache=None,
     ):
+        if (
+            self.pair_bias_attn
+            and to_keys is None
+            and conditioning_cache is None
+            and multiplicity == 1
+            and not torch.is_grad_enabled()
+            and isinstance(self.layers[0].post_lnorm, nn.Identity)
+        ):
+            mm_dtype = fused_diffusion_transformer.requested_dtype(a.device)
+            if mm_dtype is not None:
+                fused = fused_diffusion_transformer.fused_for(self, mm_dtype)
+                return fused(a, s, bias, mask)
+
         if self.pair_bias_attn:
             B, N, M, D = bias.shape
             L = len(self.layers)
