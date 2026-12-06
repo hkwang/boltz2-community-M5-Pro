@@ -23,6 +23,7 @@ from einops import rearrange
 from torch import nn
 
 from boltz.model.layers import flashpairformer, initialize
+from boltz.model.layers.triangular_attention import mps_kernel
 from boltz.model.layers.triangular_attention.utils import (
     flatten_final_dims,
     permute_final_dims,
@@ -451,7 +452,13 @@ class Attention(nn.Module):
                 # or by the fallback branch above), so pass scale=1.0 in SDPA.
                 o = _attention_sdpa(q, k, v, biases)
             else:
-                o = _attention(q, k, v, biases)
+                kargs = mps_kernel.as_kernel_args(q, k, v, biases)
+                if kargs is not None:
+                    o = mps_kernel.mps_tri_attention(*kargs)
+                    if q.dim() == 4:
+                        o = o.squeeze(0)
+                else:
+                    o = _attention(q, k, v, biases)
 
         o = o.transpose(-2, -3)
 
