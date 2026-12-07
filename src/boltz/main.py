@@ -959,6 +959,18 @@ def process_input(  # noqa: C901, PLR0912, PLR0915, D103
 
 
 @rank_zero_only
+def _process_sequentially(process, data: list) -> list:  # noqa: ANN001
+    from tqdm import tqdm
+
+    return [process(path) for path in tqdm(data)]
+
+
+# Set by `boltz serve`: runs _process_sequentially for one request in a fresh
+# process, because RDKit conformer generation draws from a process-global RNG
+# that only a fresh process starts in the same state as a cold CLI run.
+_INPUT_RUNNER = None
+
+
 def process_inputs(
     data: list[Path],
     out_dir: Path,
@@ -1103,9 +1115,7 @@ def process_inputs(
         with Pool(preprocessing_threads) as pool:
             errors = list(tqdm(pool.imap(process_input_partial, data), total=len(data)))
     else:
-        errors = []
-        for path in tqdm(data):
-            errors.append(process_input_partial(path))
+        errors = (_INPUT_RUNNER or _process_sequentially)(process_input_partial, data)
 
     # Report failures
     failures = [e for e in errors if e is not None]
@@ -1153,6 +1163,88 @@ def _records_with_stereocenters(processed: "BoltzProcessedInput") -> list[str]:
         if path.exists() and len(ResidueConstraints.load(path).chiral_atom_constraints):
             flagged.append(record.id)
     return flagged
+
+
+# In-process model cache, enabled only by `boltz serve` (a cold CLI run never
+# reuses a model). Maps a load key to [model, {RNG states before: after}].
+_MODEL_CACHE: Optional[dict] = None
+_MODEL_CACHE_SIZE = 2  # structure and affinity models
+
+
+def enable_model_cache() -> None:
+    global _MODEL_CACHE  # noqa: PLW0603
+    if _MODEL_CACHE is None:
+        _MODEL_CACHE = {}
+
+
+def _rng_states() -> tuple:
+    import random
+
+    import numpy as np
+    import torch
+
+    return (random.getstate(), np.random.get_state(), torch.random.get_rng_state())
+
+
+def _rng_key(states: tuple) -> bytes:
+    py, (_, keys, pos, gauss, cached), cpu = states
+    return pickle.dumps((py, keys.tobytes(), pos, gauss, cached, cpu.numpy().tobytes()))
+
+
+def _set_rng_states(states: tuple) -> None:
+    import random
+
+    import numpy as np
+    import torch
+
+    random.setstate(states[0])
+    np.random.set_state(states[1])
+    torch.random.set_rng_state(states[2])
+
+
+def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
+    """``model_cls.load_from_checkpoint`` with a strict load, optionally cached.
+
+    Building the model draws from the CPU RNGs (default layer initialization),
+    and later featurization depends on those streams. A cache hit therefore
+    replays the RNG states that the original load ended with, and is used only
+    when the RNG states before the load match a recorded load (as they do for
+    the same --seed); otherwise the model is loaded again.
+    """
+    from boltz.model.layers.initialize import skip_trunc_normal_init
+
+    def load():  # noqa: ANN202
+        with skip_trunc_normal_init():  # strict load overwrites every weight
+            return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
+
+    if _MODEL_CACHE is None:
+        return load()
+    st = Path(checkpoint).stat()
+    key = (
+        f"{model_cls.__module__}.{model_cls.__qualname__}",
+        str(Path(checkpoint).resolve()),
+        st.st_size,
+        st.st_mtime_ns,
+        repr(sorted(kwargs.items())),
+    )
+    before = _rng_key(_rng_states())
+    entry = _MODEL_CACHE.get(key)
+    if entry is not None and before in entry[1]:
+        _set_rng_states(entry[1][before])
+        _MODEL_CACHE[key] = _MODEL_CACHE.pop(key)  # most recently used
+        return entry[0]
+    if entry is not None:
+        # Unseen RNG state (e.g. another --seed): load again only to advance
+        # the RNGs exactly as a cold run would, and keep the warm model.
+        load()
+        entry[1][before] = _rng_states()
+        _MODEL_CACHE[key] = _MODEL_CACHE.pop(key)
+        return entry[0]
+    model = load()
+    _MODEL_CACHE[key] = [model, {before: _rng_states()}]
+    while len(_MODEL_CACHE) > _MODEL_CACHE_SIZE:
+        _MODEL_CACHE.pop(next(iter(_MODEL_CACHE)))
+    return model
 
 
 @functools.cache
@@ -1505,7 +1597,6 @@ def predict(  # noqa: C901, PLR0915, PLR0912
         PredictionError,
     )
     from boltz.model.models.boltz1 import Boltz1
-    from boltz.model.layers.initialize import skip_trunc_normal_init
     from boltz.model.models.boltz2 import Boltz2
 
     # PyTorch 2.6+ defaults torch.load to weights_only=True, which rejects
@@ -1902,20 +1993,19 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             _validate_checkpoint_for_load(checkpoint, "Boltz-2 weights")
         else:
             _validate_checkpoint_for_load(checkpoint, "Boltz-1 weights")
-        with skip_trunc_normal_init():  # strict load overwrites every weight
-            model_module = model_cls.load_from_checkpoint(
-                checkpoint,
-                strict=True,
-                predict_args=predict_args,
-                map_location=map_location,
-                diffusion_process_args=asdict(diffusion_params),
-                ema=False,
-                use_kernels=not no_kernels,
-                use_flash_attn=flash_attn,
-                pairformer_args=asdict(pairformer_args),
-                msa_args=asdict(msa_args),
-                steering_args=asdict(steering_args),
-            )
+        model_module = _load_model(
+            model_cls,
+            checkpoint,
+            predict_args=predict_args,
+            map_location=map_location,
+            diffusion_process_args=asdict(diffusion_params),
+            ema=False,
+            use_kernels=not no_kernels,
+            use_flash_attn=flash_attn,
+            pairformer_args=asdict(pairformer_args),
+            msa_args=asdict(msa_args),
+            steering_args=asdict(steering_args),
+        )
         model_module.eval()
 
         # Compute structure predictions
@@ -2019,19 +2109,18 @@ def predict(  # noqa: C901, PLR0915, PLR0912
         _validate_checkpoint_for_load(
             affinity_checkpoint, "Boltz-2 affinity weights"
         )
-        with skip_trunc_normal_init():  # strict load overwrites every weight
-            model_module = Boltz2.load_from_checkpoint(
-                affinity_checkpoint,
-                strict=True,
-                predict_args=predict_affinity_args,
-                map_location=map_location,
-                diffusion_process_args=asdict(diffusion_params),
-                ema=False,
-                pairformer_args=asdict(pairformer_args),
-                msa_args=asdict(msa_args),
-                steering_args=asdict(steering_args),
-                affinity_mw_correction=affinity_mw_correction,
-            )
+        model_module = _load_model(
+            Boltz2,
+            affinity_checkpoint,
+            predict_args=predict_affinity_args,
+            map_location=map_location,
+            diffusion_process_args=asdict(diffusion_params),
+            ema=False,
+            pairformer_args=asdict(pairformer_args),
+            msa_args=asdict(msa_args),
+            steering_args=asdict(steering_args),
+            affinity_mw_correction=affinity_mw_correction,
+        )
         model_module.eval()
 
         trainer = create_trainer(pred_writer, len(manifest_filtered.records))
@@ -2043,6 +2132,40 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             )
         except PredictionError as error:
             raise click.ClickException(str(error)) from error
+
+
+@cli.command()
+@click.option(
+    "--socket",
+    "socket_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Unix socket to listen on. Default: ~/.boltz/serve.sock",
+)
+@click.option(
+    "--warmup",
+    type=str,
+    default=None,
+    help=(
+        "Arguments of a `boltz predict` call to run once at start-up (for example "
+        "'predict in.yaml --accelerator mps --out_dir /tmp/warm'), so that the first "
+        "request is already warm."
+    ),
+)
+def serve(socket_path: Optional[Path], warmup: Optional[str]) -> None:
+    """Keep a warm process that runs `boltz predict` requests.
+
+    Set BOLTZ_SERVER to the socket path and `boltz predict ...` is sent to this
+    process, which keeps the model, compiled graphs and GPU kernels loaded
+    between requests. Results are identical to a cold `boltz predict` with the
+    same arguments. Start the server with the same BOLTZ_* / PYTORCH_*
+    environment variables that the requests use.
+    """
+    import shlex
+
+    from boltz import serve as server
+
+    server.serve(socket_path or server.default_socket(), shlex.split(warmup) if warmup else None)
 
 
 if __name__ == "__main__":

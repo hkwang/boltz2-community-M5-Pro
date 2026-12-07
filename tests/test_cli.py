@@ -449,5 +449,5 @@ class TestAffinitySteering:
 
         source = Path(main_module.__file__).read_text()
         start = source.index("predict_affinity_args = {")
-        end = source.index("Boltz2.load_from_checkpoint(", start)
+        end = source.index("_load_model(\n            Boltz2,", start)
         assert "_affinity_steering_args(use_potentials)" in source[start:end]

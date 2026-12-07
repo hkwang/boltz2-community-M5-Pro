@@ -82,7 +82,7 @@ Changelog = "https://github.com/Novel-Therapeutics/boltz-community/releases"
 Upstream = "https://github.com/jwohlwend/boltz"
 
 [project.scripts]
-boltz = "boltz.main:cli"
+boltz = "boltz.serve:launch"
 boltz2-opt = "boltz2_opt.__main__:main"
 boltz-fix-macos-libomp = "boltz.scripts.fix_macos_libomp:main"
 
