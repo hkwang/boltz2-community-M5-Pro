@@ -276,10 +276,19 @@ def _gemm_ok() -> bool:
     return _GEMM_OK
 
 
-def _token_attention(q, k, v, g, mb, tb):  # noqa: ANN001, ANN202
+@torch.library.custom_op("boltz::mps_token_attention", mutates_args=())
+def _token_attention(
+    q: Tensor, k: Tensor, v: Tensor, g: Tensor, mb: Tensor, tb: Tensor
+) -> Tensor:
+    """The Metal token-attention kernel as one opaque op (traceable by torch.compile)."""
     from boltz.model.layers.triangular_attention.mps_kernel import token_attention
 
     return token_attention(q, k, v, g, mb, tb)
+
+
+@_token_attention.register_fake
+def _(q, k, v, g, mb, tb):  # noqa: ANN001, ANN202
+    return q.new_empty(q.shape)
 
 
 def _attention_block(a, qkvg, bm, gate, w_o, lin, B, N, D, H, dh):  # noqa: ANN001, ANN202, N803

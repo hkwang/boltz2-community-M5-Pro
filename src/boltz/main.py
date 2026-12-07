@@ -1202,7 +1202,7 @@ def _set_rng_states(states: tuple) -> None:
     torch.random.set_rng_state(states[2])
 
 
-def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
+def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **kwargs):  # noqa: ANN001, ANN202, FBT001, FBT002
     """``model_cls.load_from_checkpoint`` with a strict load, optionally cached.
 
     Building the model draws from the CPU RNGs (default layer initialization),
@@ -1210,7 +1210,13 @@ def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
     replays the RNG states that the original load ended with, and is used only
     when the RNG states before the load match a recorded load (as they do for
     the same --seed); otherwise the model is loaded again.
+
+    With ``defer_init_draws`` (uncached loads only), the torch CPU draws are
+    skipped during construction and replayed on a background thread; the
+    caller must call ``fast_load.finish_pending()`` before the global CPU RNG
+    is used again (the MPS strategy does so in ``model_to_device``).
     """
+    from boltz.model import fast_load
     from boltz.model.layers.initialize import skip_trunc_normal_init
 
     def load():  # noqa: ANN202
@@ -1218,7 +1224,16 @@ def _load_model(model_cls, checkpoint: Path, **kwargs):  # noqa: ANN001, ANN202
             return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
 
     if _MODEL_CACHE is None:
-        return load()
+        if not defer_init_draws:
+            return load()
+        before = _rng_states()
+        with fast_load.count_init_draws() as count:
+            model = load()
+        if not count.ok:  # some other draw interleaved: cannot replay in order
+            _set_rng_states(before)
+            return load()
+        fast_load.defer(count.state, count.draws)
+        return model
     st = Path(checkpoint).stat()
     key = (
         f"{model_cls.__module__}.{model_cls.__qualname__}",
@@ -1259,6 +1274,15 @@ def _keep_on_device_strategy():  # noqa: ANN202
     from pytorch_lightning.strategies import SingleDeviceStrategy
 
     class KeepOnDeviceStrategy(SingleDeviceStrategy):
+        def model_to_device(self) -> None:
+            from boltz.model import fast_load
+
+            # A few large copies instead of one host-to-device copy per tensor.
+            fast_load.bulk_to_device(self.model, self.root_device)
+            super().model_to_device()
+            # Deferred model-init RNG draws must land before data loading.
+            fast_load.finish_pending()
+
         def teardown(self) -> None:
             module, self._lightning_module = self._lightning_module, None
             try:
@@ -1998,6 +2022,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             checkpoint,
             predict_args=predict_args,
             map_location=map_location,
+            defer_init_draws=accelerator == "mps",
             diffusion_process_args=asdict(diffusion_params),
             ema=False,
             use_kernels=not no_kernels,
@@ -2114,6 +2139,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             affinity_checkpoint,
             predict_args=predict_affinity_args,
             map_location=map_location,
+            defer_init_draws=accelerator == "mps",
             diffusion_process_args=asdict(diffusion_params),
             ema=False,
             pairformer_args=asdict(pairformer_args),

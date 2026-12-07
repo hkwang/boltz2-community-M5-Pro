@@ -99,7 +99,48 @@ def launch() -> None:
             sys.exit(1)
     from boltz.main import cli
 
+    if len(sys.argv) > 1 and sys.argv[1] == "predict" and _fast_exit_enabled():
+        try:
+            cli.main()
+        except SystemExit as e:
+            _fast_exit(e.code)
+        _fast_exit(0)
     sys.exit(cli())
+
+
+FAST_EXIT_ENV_VAR = "BOLTZ_FAST_EXIT"
+
+
+def _fast_exit_enabled() -> bool:
+    return os.environ.get(FAST_EXIT_ENV_VAR, "1").strip().lower() not in ("0", "false", "off")
+
+
+def _fast_exit(code: object) -> None:
+    """Exit after a finished CLI run without tearing down the interpreter.
+
+    Interpreter finalization after a prediction (thousands of modules and the
+    model's objects) takes ~0.4 s. All outputs are written and closed by then,
+    so run the atexit handlers, flush the standard streams and leave.
+    Set BOLTZ_FAST_EXIT=0 for a normal interpreter shutdown.
+    """
+    import atexit
+
+    if code is None:
+        status = 0
+    elif isinstance(code, int):
+        status = code
+    else:  # sys.exit("message") semantics
+        print(code, file=sys.stderr)
+        status = 1
+    try:
+        atexit._run_exitfuncs()  # noqa: SLF001
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        os._exit(status)
 
 
 # --------------------------------------------------------------------- server
