@@ -271,6 +271,15 @@ class AtomTransformer(Module):
         B, N, D = q.shape
         NW = N // W
 
+        if (
+            isinstance(self.diffusion_transformer.layers[0].post_lnorm, nn.Identity)
+            and to_keys is not None
+            and fused_diffusion_transformer.atom_fused_ok(q, conditioning_cache, multiplicity)
+        ):
+            c = c.view(B * NW, W, -1)
+            bias = bias.view(B * NW, W, H, -1)
+            return fused_diffusion_transformer.atom_transformer_forward(self, q, c, bias, mask, to_keys, conditioning_cache)
+
         # reshape tokens
         q = q.view((B * NW, W, -1))
         c = c.view((B * NW, W, -1))

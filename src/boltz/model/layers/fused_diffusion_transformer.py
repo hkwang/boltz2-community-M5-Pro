@@ -305,3 +305,110 @@ def fused_for(transformer, matmul_dtype: torch.dtype) -> FusedTokenTransformer: 
             fused.enable_compile()
         per[matmul_dtype] = fused
     return per[matmul_dtype]
+
+
+# ---------------------------------------------------------------------------------------------
+# Atom transformer (windowed attention) for inference on MPS: fewer, larger launches.
+# ---------------------------------------------------------------------------------------------
+_atom_cache: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def atom_fused_ok(a: Tensor, conditioning_cache, multiplicity: int) -> bool:  # noqa: ANN001
+    """Fused atom-transformer path: MPS inference, opt-in together with the fused denoiser."""
+    return (
+        a.is_mps
+        and a.dtype == torch.float32
+        and multiplicity == 1
+        and not torch.is_grad_enabled()
+        and not torch.is_autocast_enabled("mps")
+        and requested_dtype(a.device) is not None
+    )
+
+
+def _atom_weights(dt) -> dict:  # noqa: ANN001
+    """Concatenated fp32 weights of every layer, built once per transformer."""
+    hit = _atom_cache.get(dt)
+    if hit is not None:
+        return hit
+    qkvg, bqkvg, wo, wh, wout = [], [], [], [], []
+    with torch.no_grad():
+        for layer in dt.layers:
+            a = layer.pair_bias_attn
+            qkvg.append(torch.cat([a.proj_q.weight, a.proj_k.weight, a.proj_v.weight, a.proj_g.weight]).contiguous())
+            z = torch.zeros_like(a.proj_q.bias)
+            bqkvg.append(torch.cat([a.proj_q.bias, z, z, z]).contiguous())
+            wo.append(a.proj_o.weight)
+            tr = layer.transition
+            wh.append(torch.cat([tr.swish_gate[0].weight, tr.a_to_b.weight]).contiguous())
+            wout.append(tr.b_to_a.weight)
+    hit = {"qkvg": qkvg, "bqkvg": bqkvg, "wo": wo, "wh": wh, "wout": wout, "bias_key": None, "bias": None}
+    _atom_cache[dt] = hit
+    return hit
+
+
+def atom_transformer_forward(atom_tr, q: Tensor, c: Tensor, bias: Tensor, mask: Tensor, to_keys, cache) -> Tensor:  # noqa: ANN001
+    """AtomTransformer.forward for inference (multiplicity 1, conditioning cache), fp32 throughout.
+
+    Same math as the layer-by-layer path: keys/values are projected per atom and then mapped into the
+    key windows (to_keys is an exact one-hot map), all four projections run as one GEMM, the
+    windowed attention runs as one SDPA call per layer, and AdaLN/residual/SwiGLU use the fused row kernels.
+    """
+    from boltz.model.layers.mps_rowwise import ln_mod, resid_ln_mod, swiglu
+
+    W, Hk = atom_tr.attn_window_queries, atom_tr.attn_window_keys
+    dt = atom_tr.diffusion_transformer
+    layers = dt.layers
+    L = len(layers)
+    B, N, D = q.shape
+    NW = N // W
+    heads = layers[0].pair_bias_attn.num_heads
+    hd = D // heads
+    w = _atom_weights(dt)
+
+    # timestep-invariant per call: additive attention bias (pair bias + key mask) for every layer
+    # Keyed on the conditioning tensor the bias views come from: it lives for one sampling run, and the atom
+    # mask belongs to the same prediction (a fresh repeat of it is passed every step, so it cannot be the key).
+    root = bias._base if bias._base is not None else bias
+    key = w["bias_key"]
+    if key is None or key() is not root:
+        kmask = to_keys(mask.float().view(B, N, 1)).view(B * NW, Hk)
+        neg = (1 - kmask)[:, None, None, :] * -layers[0].pair_bias_attn.inf  # [B*NW, 1, 1, Hk]
+        pb = bias.view(B * NW, W, Hk, L, heads).permute(3, 0, 4, 1, 2)  # [L, B*NW, heads, W, Hk]
+        w["bias"] = (pb + neg[None]).contiguous()
+        w["bias_key"] = weakref.ref(root)
+    attn_bias = w["bias"]
+
+    cw = c.view(B * NW, W, -1)
+    a = q.view(B * NW, W, D).contiguous().clone()
+    eps = layers[0].adaln.a_norm.eps
+    def modulation(adaln):  # noqa: ANN001, ANN202
+        if cache is not None:
+            return cache.modulation(adaln, cw)
+        n = adaln.s_norm(cw)
+        return torch.sigmoid(adaln.s_scale(n)), adaln.s_bias(n)
+
+    def gate_of(proj):  # noqa: ANN001, ANN202
+        return cache.gate(proj, cw) if cache is not None else proj(cw)
+
+    mods = [modulation(layer.adaln) for layer in layers]  # (scale, shift)
+    tmods = [modulation(layer.transition.adaln) for layer in layers]
+    x = ln_mod(a, mods[0][1], mods[0][0], eps, torch.float32)
+    for i, layer in enumerate(layers):
+        qkvg = F.linear(x, w["qkvg"][i], w["bqkvg"][i])  # [B*NW, W, 4D]
+        # window gather of the per-atom k/v (to_keys is an exact one-hot map; as a matmul it beats gather on MPS)
+        kv = to_keys(qkvg[..., D:3 * D].reshape(B, N, 2 * D)).view(B * NW, Hk, 2, heads, hd)
+        qh = qkvg[..., :D].view(B * NW, W, heads, hd).transpose(1, 2)
+        o = F.scaled_dot_product_attention(
+            qh, kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2), attn_mask=attn_bias[i], scale=hd**-0.5
+        )
+        o = o.transpose(1, 2).reshape(B * NW, W, D)
+        y = F.linear(torch.sigmoid(qkvg[..., 3 * D:]) * o, w["wo"][i])
+        gate = gate_of(layer.output_projection)
+        x = resid_ln_mod(a, gate, y, tmods[i][1], tmods[i][0], eps)
+        y = F.linear(swiglu(F.linear(x, w["wh"][i])), w["wout"][i])
+        gate = gate_of(layer.transition.output_projection)
+        if i + 1 < L:
+            x = resid_ln_mod(a, gate, y, mods[i + 1][1], mods[i + 1][0], eps)
+        else:
+            a = torch.addcmul(a, gate, y)
+    return a.view(B, N, D)
