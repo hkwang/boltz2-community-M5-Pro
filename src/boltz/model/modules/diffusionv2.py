@@ -16,6 +16,7 @@ import boltz.model.layers.initialize as init
 from boltz.model.layers import denoiser_inference
 from boltz.data import const
 from boltz.model.loss.diffusionv2 import (
+    report_deferred_align_warnings,
     smooth_lddt_loss,
     weighted_rigid_align,
 )
@@ -430,7 +431,15 @@ class AtomDiffusion(Module):
         # get the schedule, which is returned as (sigma, gamma) tuple, and pair up with the next sigma and gamma
         sigmas = self.sample_schedule(num_sampling_steps)
         gammas = torch.where(sigmas > self.gamma_min, self.gamma_0, 0.0)
-        sigmas_and_gammas = list(zip(sigmas[:-1], sigmas[1:], gammas[1:]))
+        # On MPS, read the schedule once instead of three .item() host syncs per step
+        # (same float values either way).
+        defer_sync = self.device.type == "mps"
+        if defer_sync:
+            sigma_list, gamma_list = sigmas.tolist(), gammas.tolist()
+            sigmas_and_gammas = list(zip(sigma_list[:-1], sigma_list[1:], gamma_list[1:]))
+        else:
+            sigmas_and_gammas = list(zip(sigmas[:-1], sigmas[1:], gammas[1:]))
+        align_warnings = [] if defer_sync else None
         if self.training and self.step_scale_random is not None:
             step_scale = np.random.choice(self.step_scale_random)
         else:
@@ -465,7 +474,8 @@ class AtomDiffusion(Module):
                     "bmd,bds->bms", scaled_guidance_update, random_R
                 )
 
-            sigma_tm, sigma_t, gamma = sigma_tm.item(), sigma_t.item(), gamma.item()
+            if not defer_sync:
+                sigma_tm, sigma_t, gamma = sigma_tm.item(), sigma_t.item(), gamma.item()
 
             t_hat = sigma_tm * (1 + gamma)
             steering_t = 1.0 - (step_idx / num_sampling_steps)
@@ -608,6 +618,7 @@ class AtomDiffusion(Module):
                         atom_coords_denoised.float(),
                         atom_mask.float(),
                         atom_mask.float(),
+                        deferred_warnings=align_warnings,
                     )
 
                 atom_coords_noisy = atom_coords_noisy.to(atom_coords_denoised)
@@ -619,6 +630,7 @@ class AtomDiffusion(Module):
 
             atom_coords = atom_coords_next
 
+        report_deferred_align_warnings(align_warnings)
         return dict(sample_atom_coords=atom_coords, diff_token_repr=token_repr)
 
     def loss_weight(self, sigma):

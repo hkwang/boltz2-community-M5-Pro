@@ -5,15 +5,23 @@ import torch
 import torch.nn.functional as F
 from einops import einsum, rearrange
 
+from boltz.model.layers import mps_linalg
+
 
 def weighted_rigid_align(
     true_coords,  # Float['b n 3'],       #  true coordinates
     pred_coords,  # Float['b n 3'],       # predicted coordinates
     weights,  # Float['b n'],             # weights for each atom
     mask,  # Bool['b n'] | None = None    # mask for variable lengths
+    deferred_warnings=None,  # list | None: collect the warning conditions as tensors (no host sync)
 ):  # -> Float['b n 3']:
     """Algorithm 28 : note there is a problem with the pseudocode in the paper where predicted and
-    GT are swapped in algorithm 28, but correct in equation (2)."""
+    GT are swapped in algorithm 28, but correct in equation (2).
+
+    With ``deferred_warnings`` (a list), the two diagnostic checks are appended as device tensors
+    instead of being evaluated here, so a sampling loop does not synchronize with the device every
+    step; report them afterwards with ``report_deferred_align_warnings``.
+    """
 
     out_shape = torch.broadcast_shapes(true_coords.shape, pred_coords.shape)
     *batch_size, num_points, dim = out_shape
@@ -31,7 +39,9 @@ def weighted_rigid_align(
     true_coords_centered = true_coords - true_centroid
     pred_coords_centered = pred_coords - pred_centroid
 
-    if torch.any(mask.sum(dim=-1) < (dim + 1)):
+    if deferred_warnings is not None:
+        deferred_warnings.append(("points", torch.any(mask.sum(dim=-1) < (dim + 1))))
+    elif torch.any(mask.sum(dim=-1) < (dim + 1)):
         print(
             "Warning: The size of one of the point clouds is <= dim+1. "
             + "`WeightedRigidAlign` cannot return a unique rotation."
@@ -49,13 +59,19 @@ def weighted_rigid_align(
     original_dtype = cov_matrix.dtype
     cov_matrix_32 = cov_matrix.to(dtype=torch.float32)
 
-    U, S, V = torch.linalg.svd(
-        cov_matrix_32, driver="gesvd" if cov_matrix_32.is_cuda else None
-    )
+    if mps_linalg.enabled(cov_matrix_32):
+        U, S, V = mps_linalg.svd3(cov_matrix_32)  # on the GPU: no host sync
+    else:
+        U, S, V = torch.linalg.svd(
+            cov_matrix_32, driver="gesvd" if cov_matrix_32.is_cuda else None
+        )
     V = V.mH
 
     # Catch ambiguous rotation by checking the magnitude of singular values
-    if (S.abs() <= 1e-15).any() and not (num_points < (dim + 1)):
+    if deferred_warnings is not None:
+        if not (num_points < (dim + 1)):
+            deferred_warnings.append(("rank", (S.abs() <= 1e-15).any()))
+    elif (S.abs() <= 1e-15).any() and not (num_points < (dim + 1)):
         print(
             "Warning: Excessively low rank of "
             + "cross-correlation between aligned point clouds. "
@@ -84,6 +100,25 @@ def weighted_rigid_align(
 
     return aligned_coords
 
+
+
+def report_deferred_align_warnings(deferred_warnings):
+    """Print each deferred weighted_rigid_align warning once (one host sync)."""
+    if not deferred_warnings:
+        return
+    flags = torch.stack([flag for _, flag in deferred_warnings]).cpu().tolist()
+    seen = {kind for (kind, _), hit in zip(deferred_warnings, flags) if hit}
+    if "points" in seen:
+        print(
+            "Warning: The size of one of the point clouds is <= dim+1. "
+            + "`WeightedRigidAlign` cannot return a unique rotation."
+        )
+    if "rank" in seen:
+        print(
+            "Warning: Excessively low rank of "
+            + "cross-correlation between aligned point clouds. "
+            + "`WeightedRigidAlign` cannot return a unique rotation."
+        )
 
 def smooth_lddt_loss(
     pred_coords,  # Float['b n 3'],
