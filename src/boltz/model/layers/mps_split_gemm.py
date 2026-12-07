@@ -109,6 +109,32 @@ kernel void ln_split128(device const float* x [[buffer(0)]], device const float*
     if (P[7]) *(device half4*)(lo + row * 128 + lane * 4) = half4(y - float4(h));
 }
 
+// ln_split128 plus the 4-head triangle bias from the fp32 normalized row: tb[h][a][b] = log2(e) * (y . Wt[h]),
+// written into the key-padded [4][A][Jp] layout of the attention kernel. P as ln_split128 with P[5] = Jp.
+kernel void ln_split128_tri(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                            device const float* b [[buffer(2)]], device half* hi [[buffer(3)]],
+                            device half* lo [[buffer(4)]], constant long* P [[buffer(5)]],
+                            constant float& eps [[buffer(6)]], device const float* wt [[buffer(7)]],
+                            device float* tb [[buffer(8)]],
+                            uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    const long row = (long)tg * 8 + sg;
+    const long R = P[3] * P[4];
+    if (row >= R) return;
+    const long a = row / P[3], bb = row - a * P[3];
+    const float4 v = *(device const float4*)(x + a * P[1] + bb * P[2] + lane * 4);
+    const float mean = simd_sum(v.x + v.y + v.z + v.w) * (1.0f / 128.0f);
+    const float4 d = v - mean;
+    const float rstd = rsqrt(simd_sum(dot(d, d)) * (1.0f / 128.0f) + eps);
+    const float4 y = d * rstd * *(device const float4*)(w + lane * 4) + *(device const float4*)(b + lane * 4);
+    const half4 h = half4(y);
+    *(device half4*)(hi + row * 128 + lane * 4) = h;
+    if (P[7]) *(device half4*)(lo + row * 128 + lane * 4) = half4(y - float4(h));
+    float t[4];
+    for (int k = 0; k < 4; ++k) t[k] = simd_sum(dot(y, *(device const float4*)(wt + k * 128 + lane * 4)));
+    if (lane < 4) tb[((long)lane * P[4] + a) * P[5] + bb] = t[lane] * 1.4426950408889634f;
+}
+
 // Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off), 5 add residual Rz
 template <int BM, int BN>
 kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
@@ -128,6 +154,23 @@ kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
     for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = 0.0f;
     if (P[7]) { op.run(xl, wh, c); op.run(xh, wl, c); } op.run(xh, wh, c);
     const bool hb = P[3] != 0;
+    if (P[4] == 0) {  // plain row order: epilogue in registers, then the tensor-op store (faster than scalar stores)
+        if (hb) {
+#pragma unroll
+            for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) {
+                const int n = n0 + c.get_multidimensional_index(i)[0];
+                c[i] += n < N ? bias[n] : 0.0f;
+            }
+        }
+        if (P[5]) {  // Rz + (XW^T + bias), as in the scalar epilogue
+            auto r = op.template get_destination_cooperative_tensor<decltype(xh), decltype(wh), float>();
+            r.load(tensor<device float, ext2, tensor_inline>((device float*)Rz, ext2(N, M)).slice(n0, m0));
+#pragma unroll
+            for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = r[i] + c[i];
+        }
+        c.store(tensor<device float, ext2, tensor_inline>(Y, ext2(N, M)).slice(n0, m0));
+        return;
+    }
 #pragma unroll
     for (uint16_t i = 0; i < c.get_capacity(); ++i) {
         if (c.is_valid_element(i)) {
@@ -307,17 +350,14 @@ kernel void gate_out(device half* Ah [[buffer(0)]], device half* Al [[buffer(1)]
     if (P[7]) { op.run(al, wph, cp); op.run(ah, wpl, cp); op.run(xl, wgh, cg); op.run(xh, wgl, cg); }
     op.run(ah, wph, cp); op.run(xh, wgh, cg);
 #pragma unroll
-    for (uint16_t i = 0; i < cp.get_capacity(); ++i) {
-        if (cp.is_valid_element(i)) {
-            auto idx = cp.get_multidimensional_index(i);
-            const int n = n0 + idx[0], m = m0 + idx[1];
-            if (n < N && m < M) {
-                const float y = cp[i] * (1.0f / (1.0f + exp(-cg[i])));
-                const long o = (long)m * N + n;
-                Y[o] = P[3] ? Rz[o] + y : y;
-            }
-        }
+    for (uint16_t i = 0; i < cp.get_capacity(); ++i)
+        if (cp.is_valid_element(i)) cp[i] *= 1.0f / (1.0f + exp(-cg[i]));
+    if (P[3]) {  // residual: reuse cg as the residual tile
+        cg.load(tensor<device float, ext2, tensor_inline>((device float*)Rz, ext2(N, M)).slice(n0, m0));
+#pragma unroll
+        for (uint16_t i = 0; i < cp.get_capacity(); ++i) if (cp.is_valid_element(i)) cp[i] += cg[i];
     }
+    cp.store(tensor<device float, ext2, tensor_inline>(Y, ext2(N, M)).slice(n0, m0));
 }
 template [[host_name("gate_in_cm_64_64")]] kernel void gate_in_cm<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device const float*, constant long*, uint2);
 template [[host_name("gate_out_64_64")]] kernel void gate_out<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device float*, constant long*, device const float*, uint2);
@@ -397,6 +437,24 @@ def split_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     key = id(w)
     _WCACHE[key] = (weakref.ref(w, lambda _r, k=key: _WCACHE.pop(k, None)), version, pair)
     return pair
+
+
+def ln_split_tri(x3: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float, wt: torch.Tensor, jp: int):
+    """ln_split of fp32 [A, B, 128] plus the triangle bias log2(e) * LN(x) Wt^T ([4, 128] fp32 weight) as the
+    key-padded fp32 [1, 4, A, jp] tensor that tri_attention_gated_split takes as tri_bias_prepped."""
+    A, Bn, D = x3.shape
+    R = A * Bn
+    hi = torch.empty((R, D), device=x3.device, dtype=torch.float16)
+    lo = torch.empty_like(hi)
+    tb = torch.zeros((1, 4, A, jp), device=x3.device, dtype=torch.float32)
+    _lib().ln_split128_tri(x3, weight, bias, hi, lo, _p([D, x3.stride(0), x3.stride(1), Bn, A, jp]), float(eps),
+                           wt, tb, threads=(((R + 7) // 8) * 256, 1, 1), group_size=(256, 1, 1))
+    return hi, lo, tb
+
+
+def _ln128_ok(x3: torch.Tensor) -> bool:
+    return (x3.shape[-1] == 128 and x3.stride(-1) == 1 and x3.stride(0) % 4 == 0 and x3.stride(1) % 4 == 0
+            and x3.storage_offset() % 4 == 0)
 
 
 def ln_split(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float):
@@ -526,30 +584,35 @@ def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001
     if mask is None:
         mask = x.new_ones(x.shape[:-1])
     xv, mv = (x, mask) if module.starting else (x.transpose(-2, -3), mask.transpose(-1, -2))
-    xs = ln_split(xv[0], module.layer_norm.weight, module.layer_norm.bias, module.layer_norm.eps)
+    ln = module.layer_norm
     key = ("tri_att",) + tuple(
         (id(w), w._version)
         for w in (mha.linear_q.weight, mha.linear_k.weight, mha.linear_v.weight, mha.linear_g.weight, module.linear.weight)
     )
     hit = module.__dict__.get("_split_att_cache")
     if hit is None or hit[0] != key:
-        w = torch.cat(
-            [mha.linear_q.weight / math.sqrt(Dh), mha.linear_k.weight, mha.linear_v.weight, mha.linear_g.weight,
-             module.linear.weight], 0
-        ).detach()
-        hit = (key, split(w), split(mha.linear_o.weight.detach()))
+        wqkvg = [mha.linear_q.weight / math.sqrt(Dh), mha.linear_k.weight, mha.linear_v.weight, mha.linear_g.weight]
+        w = torch.cat([*wqkvg, module.linear.weight], 0).detach()
+        hit = (key, split(w), split(mha.linear_o.weight.detach()), split(torch.cat(wqkvg, 0).detach()),
+               module.linear.weight.detach().float().contiguous())
         module.__dict__["_split_att_cache"] = hit
-    _, win, wo = hit
+    _, win, wo, win4, wtri = hit
     HD = H * Dh
-    W = win[0].shape[0]  # 4 * HD + H
-    y = gemm(xs, win)  # [R, W]
-    y5 = y.view(B, N, N, W)
-    q, k, v = (y5[..., i * HD:(i + 1) * HD].unflatten(-1, (H, Dh)).transpose(-2, -3) for i in range(3))
-    tri_bias = y5[..., 4 * HD:].permute(0, 3, 1, 2).unsqueeze(1)
     mask_bias = module.inf * (mv[..., :, None, None, :] - 1)
-    g = y5[..., 3 * HD:4 * HD].unflatten(-1, (H, Dh)).transpose(-2, -3)
+    x3 = xv[0]
+    if H == 4 and _ln128_ok(x3):  # triangle bias from the LayerNorm kernel; q/k/v/g GEMM exactly 4 * 128 wide
+        xh, xl, tb = ln_split_tri(x3, ln.weight, ln.bias, ln.eps, wtri, mps_kernel.key_pad(N))
+        y = gemm((xh, xl), win4)  # [R, 4 * HD]
+        tri_bias, tb_prepped = None, tb
+    else:
+        xs = ln_split(x3, ln.weight, ln.bias, ln.eps)
+        y = gemm(xs, win)  # [R, 4 * HD + H]
+        tri_bias, tb_prepped = y.view(B, N, N, -1)[..., 4 * HD:].permute(0, 3, 1, 2).unsqueeze(1), None
+    y5 = y.view(B, N, N, -1)
+    q, k, v, g = (y5[..., i * HD:(i + 1) * HD].unflatten(-1, (H, Dh)).transpose(-2, -3) for i in range(4))
     hh, hl = mps_kernel.tri_attention_gated_split(
-        q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting, write_lo=_p([])[7] == 1
+        q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting, write_lo=_p([])[7] == 1,
+        tri_bias_prepped=tb_prepped,
     )
     hh, hl = hh.view(R, HD), hl.view(R, HD)
     res = None

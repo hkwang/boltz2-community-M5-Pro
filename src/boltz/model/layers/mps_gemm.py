@@ -53,20 +53,21 @@ kernel void gemm(device T* X [[buffer(0)]],
     auto mW = tW.slice(0, n0);
     auto c = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), float>();
     op.run(mX, mW, c);
-    if (EPI == 0) {          // Y = XW^T (+ bias)
+    if (EPI == 0) {          // Y = XW^T (+ bias); converted in registers, written with the tensor-op store
         const bool hb = P[4] != 0;
+        auto h = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), T>();
 #pragma unroll
         for (uint16_t i = 0; i < c.get_capacity(); ++i) {
             if (c.is_valid_element(i)) {
-                auto idx = c.get_multidimensional_index(i);
-                const int n = n0 + idx[0], m = m0 + idx[1];
-                if (n < N && m < M) {
-                    float v = c[i];
-                    if (hb) v += float(bias[n]);
-                    Y[(long)m * N + n] = T(v);
+                float v = c[i];
+                if (hb) {
+                    const int n = n0 + c.get_multidimensional_index(i)[0];
+                    v += n < N ? float(bias[n]) : 0.0f;
                 }
+                h[i] = T(v);
             }
         }
+        h.store(mat(Y, N, M).slice(n0, m0));
     } else {                 // A += G * (XW^T)
         const long sa = P[3], sg = P[5];
 #pragma unroll
@@ -131,6 +132,7 @@ INST("f16", half, 64, 64, 4)
 INST("f16", half, 64, 128, 4)
 INST("f16", half, 64, 32, 4)
 INST("f16", half, 32, 64, 4)
+INST("f16", half, 32, 128, 4)
 INST("bf16", bfloat, 64, 64, 4)
 INST("bf16", bfloat, 64, 32, 4)
 """

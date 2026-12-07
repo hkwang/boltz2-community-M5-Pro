@@ -424,17 +424,30 @@ def tri_attention_fused(q, k, v, mask_bias, tri_bias, cfg=None, out_layout="jh")
     return out
 
 
-def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False, write_lo=True):
+def key_pad(J: int) -> int:
+    """Key length the fp32 triangle kernel pads biases to."""
+    bk = DEFAULT_CFG[torch.float32][2]
+    return (J + bk - 1) // bk * bk
+
+
+def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False, write_lo=True,
+                              tri_bias_prepped=None):
     """fp32 sigmoid(g) * attention, returned as split fp16 (hi, lo), each a contiguous [B, I, J, H*D] buffer.
 
     q, k, v, g: fp32 [B, I, H, J, D] views (unit stride on D); biases as in tri_attention_fused.
     transpose_out: write the result in [B, J, I, H*D] order instead (I == J).
+    tri_bias_prepped: instead of tri_bias, a contiguous fp32 [B, H, J, key_pad(J)] tensor already scaled
+    by log2(e) and zero padded on the key axis.
     """
     B, I, H, J, D = q.shape
     mt, nsg, bk, db = DEFAULT_CFG[torch.float32]
-    Jp = (J + bk - 1) // bk * bk
-    tbx = tri_bias.expand(B, 1, H, J, J)
-    tb = _prep_bias(tbx, B, H, J, J, Jp, (tbx.stride(0), tbx.stride(2), tbx.stride(3), tbx.stride(4)), q.device)
+    Jp = key_pad(J)
+    if tri_bias_prepped is not None:
+        tb = tri_bias_prepped
+        assert tb.shape == (B, H, J, Jp) and tb.is_contiguous() and tb.dtype == torch.float32
+    else:
+        tbx = tri_bias.expand(B, 1, H, J, J)
+        tb = _prep_bias(tbx, B, H, J, J, Jp, (tbx.stride(0), tbx.stride(2), tbx.stride(3), tbx.stride(4)), q.device)
     mbx = mask_bias.expand(B, I, 1, 1, J)
     mb = _prep_bias(mbx, B, 1, I, J, Jp, (mbx.stride(0), 0, mbx.stride(1), mbx.stride(4)), q.device)
     hi = torch.empty((B, I, J, H, D), device=q.device, dtype=torch.float16)
