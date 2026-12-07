@@ -59,27 +59,28 @@ def test_rowwise(dtype):
 
 
 
+@pytest.mark.parametrize("cond", [torch.float16, torch.float32])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-def test_rowwise_raw_conditioning_is_bitwise(dtype):
-    """fp16 gate/shift/scale with in-kernel sigmoid == the fp32 sigmoid(x.float()) inputs, bit for bit."""
+def test_rowwise_raw_conditioning_is_bitwise(dtype, cond):
+    """Pre-sigmoid gate/scale with in-kernel sigmoid == torch.sigmoid(x.float()) inputs, bit for bit."""
     from boltz.model.layers import mps_rowwise as R
 
     torch.manual_seed(0)
     B, N, L, D = 1, 135, 3, 768
-    mod = (torch.randn(B, N, L, 4, D, device=DEV) * 4).half()
-    gates = (torch.randn(B, N, L, 2, D, device=DEV) * 4).half()
+    mod = (torch.randn(B, N, L, 4, D, device=DEV) * 4).to(cond)
+    gates = (torch.randn(B, N, L, 2, D, device=DEV) * 4).to(cond)
     a = torch.randn(B, N, D, device=DEV) * 3 + 1
     modf, gatesf = mod.float(), torch.sigmoid(gates.float())
     scales = torch.sigmoid(modf[:, :, :, 0::2]).contiguous()
 
     ref = R.ln_mod(a, modf[:, :, 1, 1], scales[:, :, 1, 0], 1e-5, dtype)
-    out = R.ln_mod(a, mod[:, :, 1, 1], mod[:, :, 1, 0], 1e-5, dtype)
+    out = R.ln_mod(a, mod[:, :, 1, 1], mod[:, :, 1, 0], 1e-5, dtype, raw=True)
     assert torch.equal(out, ref)
 
     y = torch.randn(B, N, D, device=DEV, dtype=dtype)
     a_ref, a_raw = a.clone(), a.clone()
     ref = R.resid_ln_mod(a_ref, gatesf[:, :, 2, 1], y, modf[:, :, 2, 3], scales[:, :, 2, 1], 1e-5)
-    out = R.resid_ln_mod(a_raw, gates[:, :, 2, 1], y, mod[:, :, 2, 3], mod[:, :, 2, 2], 1e-5)
+    out = R.resid_ln_mod(a_raw, gates[:, :, 2, 1], y, mod[:, :, 2, 3], mod[:, :, 2, 2], 1e-5, raw=True)
     assert torch.equal(a_raw, a_ref)
     assert torch.equal(out, ref)
 

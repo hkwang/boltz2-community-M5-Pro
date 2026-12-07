@@ -234,9 +234,9 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
     a = a.float().contiguous().clone()
     s = s.float()
     sn = F.layer_norm(s, (D,), eps=s_eps)
-    # fp16 without tensor-op GEMMs: the row-wise kernels read the fp16 conditioning
-    # directly and apply the sigmoids themselves (bitwise equal to the fp32 chain below).
-    raw = mm == torch.float16 and not gemm
+    # fp16/fp32 without tensor-op GEMMs: the row-wise kernels read the matmul outputs
+    # directly and apply the sigmoids themselves (bitwise equal to the chain below).
+    raw = mm in (torch.float16, torch.float32) and not gemm
     if raw:
         mod = F_linear(sn.to(mm), w_sn, b_sn).view(B, N, L, 4, D)
         gates = F_linear(s.to(mm), w_sr, b_sr).view(B, N, L, 2, D)
@@ -245,7 +245,7 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
         mod = F_linear(sn.to(mm), w_sn, b_sn).float().view(B, N, L, 4, D)
         gates = torch.sigmoid(F_linear(s.to(mm), w_sr, b_sr).float()).view(B, N, L, 2, D)
         scales = torch.sigmoid(mod[:, :, :, 0::2]).contiguous()  # [B, N, L, 2, D]
-    x = ln_mod(a, mod[:, :, 0, 1], scales[:, :, 0, 0], a_eps, mm)
+    x = ln_mod(a, mod[:, :, 0, 1], scales[:, :, 0, 0], a_eps, mm, raw)
     for i in range(L):
         if gemm:
             qkvg = mps_gemm.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
@@ -260,10 +260,10 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
                 x = ln_mod(a, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps, mm)
             continue
         y = F_linear(o, w_o[i])
-        x = resid_ln_mod(a, gates[:, :, i, 0], y, mod[:, :, i, 3], scales[:, :, i, 1], a_eps)
+        x = resid_ln_mod(a, gates[:, :, i, 0], y, mod[:, :, i, 3], scales[:, :, i, 1], a_eps, raw)
         y = F_linear(swiglu(F_linear(x, w_h[i])), w_out[i])
         if i + 1 < L:
-            x = resid_ln_mod(a, gates[:, :, i, 1], y, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps)
+            x = resid_ln_mod(a, gates[:, :, i, 1], y, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps, raw)
         else:
             gate = torch.sigmoid(gates[:, :, i, 1].float()) if raw else gates[:, :, i, 1]
             a = torch.addcmul(a, gate, y.float())

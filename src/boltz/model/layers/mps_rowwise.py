@@ -34,13 +34,15 @@ inline float tg_sum(float v, threadgroup float* sh, ushort tid, ushort sg, ushor
 
 // P: 0 D, 1 eps-bits(unused), 2 a row stride, 3 shift row stride, 4 scale row stride,
 //    5 gate row stride, 6 y row stride, 7 out row stride
-// C = float: gate/shift/scale are used as given. C = half ("raw" conditioning): they are the
-// fp16 matmul outputs and gate/scale get sigmoid applied here (1/(1+exp(-x)) on the fp32 value,
-// bitwise equal to torch.sigmoid(x.float()) on MPS for every fp16 x).
-template <typename C> inline float cond_sig(C v) { return float(v); }
-template <> inline float cond_sig<half>(half v) { const float x = float(v); return 1.0f / (1.0f + exp(-x)); }
+// SIG = false: gate/shift/scale (type C) are used as given. SIG = true ("raw" conditioning): they
+// are the matmul outputs (fp16 or fp32) and gate/scale get sigmoid applied here: 1/(1+exp(-x)) on
+// the fp32 value, bitwise equal to torch.sigmoid(x.float()) on MPS for every fp16 and fp32 x.
+template <typename C, bool SIG> inline float cond_sig(C v) {
+    const float x = float(v);
+    return SIG ? 1.0f / (1.0f + exp(-x)) : x;
+}
 
-template <typename T, bool RESID, typename C>
+template <typename T, bool RESID, typename C, bool SIG>
 kernel void ln_mod(device float* a [[buffer(0)]],
                    device const C* gate [[buffer(1)]],
                    device const T* y [[buffer(2)]],
@@ -67,7 +69,7 @@ kernel void ln_mod(device float* a [[buffer(0)]],
         if (c < D) {
             v = ar[c];
             if (RESID) {
-                v += cond_sig<C>(gate[row * P[5] + c]) * float(y[row * P[6] + c]);
+                v += cond_sig<C, SIG>(gate[row * P[5] + c]) * float(y[row * P[6] + c]);
                 ar[c] = v;
             }
         }
@@ -85,7 +87,7 @@ kernel void ln_mod(device float* a [[buffer(0)]],
 #pragma unroll
     for (int e = 0; e < MAXE; ++e) {
         int c = tid + e * TG;
-        if (c < D) out[row * P[7] + c] = T(fma(cond_sig<C>(scale[row * P[4] + c]), (x[e] - mean) * rstd, float(shift[row * P[3] + c])));
+        if (c < D) out[row * P[7] + c] = T(fma(cond_sig<C, SIG>(scale[row * P[4] + c]), (x[e] - mean) * rstd, float(shift[row * P[3] + c])));
     }
 }
 
@@ -105,10 +107,12 @@ kernel void swiglu(device const T* h [[buffer(0)]],
 }
 
 #define INST(TN, T) \
-template [[host_name("ln_mod_" TN)]] kernel void ln_mod<T, false, float>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
-template [[host_name("resid_ln_mod_" TN)]] kernel void ln_mod<T, true, float>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
-template [[host_name("ln_mod_raw_" TN)]] kernel void ln_mod<T, false, half>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
-template [[host_name("resid_ln_mod_raw_" TN)]] kernel void ln_mod<T, true, half>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+template [[host_name("ln_mod_" TN)]] kernel void ln_mod<T, false, float, false>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+template [[host_name("resid_ln_mod_" TN)]] kernel void ln_mod<T, true, float, false>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+template [[host_name("ln_mod_raw_" TN)]] kernel void ln_mod<T, false, half, true>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+template [[host_name("resid_ln_mod_raw_" TN)]] kernel void ln_mod<T, true, half, true>(device float*, device const half*, device const T*, device const half*, device const half*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+template [[host_name("ln_mod_raw32_" TN)]] kernel void ln_mod<T, false, float, true>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
+template [[host_name("resid_ln_mod_raw32_" TN)]] kernel void ln_mod<T, true, float, true>(device float*, device const float*, device const T*, device const float*, device const float*, device T*, constant long*, constant float&, uint, ushort, ushort, ushort); \
 template [[host_name("swiglu_" TN)]] kernel void swiglu<T>(device const T*, device T*, constant long*, uint2);
 
 INST("f32", float)
@@ -147,7 +151,7 @@ def _rows(t: torch.Tensor) -> tuple[int, int]:
     return rows, stride
 
 
-def _launch(a, gate, y, shift, scale, eps, out_dtype, resid):  # noqa: ANN001, ANN202
+def _launch(a, gate, y, shift, scale, eps, out_dtype, resid, raw=False):  # noqa: ANN001, ANN202
     D = a.shape[-1]
     rows, sa = _rows(a)
     out = torch.empty(a.shape, device=a.device, dtype=out_dtype)
@@ -156,10 +160,13 @@ def _launch(a, gate, y, shift, scale, eps, out_dtype, resid):  # noqa: ANN001, A
     sg = _rows(gate)[1] if resid else 0
     sy = _rows(y)[1] if resid else 0
     P = [D, 0, sa, ss, sc, sg, sy, D]
-    raw = shift.dtype == torch.float16
-    if raw and not (scale.dtype == torch.float16 and (not resid or gate.dtype == torch.float16)):
-        raise ValueError("raw (fp16) conditioning needs fp16 gate, shift and scale")
-    name = ("resid_ln_mod_" if resid else "ln_mod_") + ("raw_" if raw else "") + _DT[out_dtype]
+    cdt = shift.dtype
+    if cdt == torch.float16:
+        raw = True  # fp16 conditioning is always raw (pre-sigmoid)
+    if cdt not in (torch.float16, torch.float32) or scale.dtype != cdt or (resid and gate.dtype != cdt):
+        raise ValueError("gate, shift and scale must all be fp32, or all fp16 (raw)")
+    tag = ("raw_" if cdt == torch.float16 else "raw32_") if raw else ""
+    name = ("resid_ln_mod_" if resid else "ln_mod_") + tag + _DT[out_dtype]
     getattr(_lib(), name)(
         a, gate if resid else shift, y if resid else out, shift, scale, out, P, float(eps),
         threads=(rows * 256, 1, 1), group_size=(256, 1, 1),
@@ -167,14 +174,20 @@ def _launch(a, gate, y, shift, scale, eps, out_dtype, resid):  # noqa: ANN001, A
     return out
 
 
-def ln_mod(a, shift, scale, eps, out_dtype):  # noqa: ANN001, ANN201
-    """shift + scale * LayerNorm(a) (no affine), written in out_dtype."""
-    return _launch(a, None, None, shift, scale, eps, out_dtype, False)
+def ln_mod(a, shift, scale, eps, out_dtype, raw=False):  # noqa: ANN001, ANN201
+    """shift + scale * LayerNorm(a) (no affine), written in out_dtype.
+
+    raw: ``scale`` is pre-sigmoid (implied for fp16 conditioning).
+    """
+    return _launch(a, None, None, shift, scale, eps, out_dtype, False, raw)
 
 
-def resid_ln_mod(a, gate, y, shift, scale, eps):  # noqa: ANN001, ANN201
-    """a += gate * y in place; returns shift + scale * LayerNorm(a) in y's dtype."""
-    return _launch(a, gate, y, shift, scale, eps, y.dtype, True)
+def resid_ln_mod(a, gate, y, shift, scale, eps, raw=False):  # noqa: ANN001, ANN201
+    """a += gate * y in place; returns shift + scale * LayerNorm(a) in y's dtype.
+
+    raw: ``gate`` and ``scale`` are pre-sigmoid (implied for fp16 conditioning).
+    """
+    return _launch(a, gate, y, shift, scale, eps, y.dtype, True, raw)
 
 
 def swiglu(h):  # noqa: ANN001, ANN201
