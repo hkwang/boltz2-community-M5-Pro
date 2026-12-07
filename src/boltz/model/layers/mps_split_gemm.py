@@ -431,6 +431,126 @@ INST(64, 32)
 INST(32, 64)
 INST(128, 64)
 INST(32, 128)
+
+// ---------------------------------------------------------------------------------------------
+// Triangle attention core on tensor ops, all intermediates in cooperative tensors (one simdgroup
+// per 16 queries of one (b, i, h) row): S = Q K^T (fp16 operands, fp32 accumulate), log2-domain
+// biases + online softmax in fp32 on the cooperative tensor (reduce_rows), P as fp16 left input,
+// O += P V (fp32). Output sigmoid(g) * O as split fp16 (hi, optional lo), like tri_attn_gsplit.
+// q,k,v,g: half [.., J, 32]; P (int64): 0 J, 1 H, 2 TJ, 3 I, 4..7 q strides (b,i,h,j), 8..11 k,
+// 12..15 v, 16..19 out, 20..23 g, 24 write lo. tb: fp32 [B,H,J,TJ], mb: fp32 [B,I,TJ] (x log2 e);
+// TJ % 32 == 0 and mb padded with -1e30 past J (no key bounds checks in the loop).
+// ---------------------------------------------------------------------------------------------
+constant constexpr int TC_BQ = 16, TC_BK = 32, TC_NSG = 4;
+template <int TC_DH>
+kernel void tri_attn_ct(device half* q [[buffer(0)]], device half* k [[buffer(1)]], device half* v [[buffer(2)]],
+                        device const float* mb [[buffer(3)]], device const float* tb [[buffer(4)]],
+                        device half* out [[buffer(5)]], constant long* P [[buffer(6)]], device half* g [[buffer(7)]],
+                        device half* olo [[buffer(8)]],
+                        uint3 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    using ext1 = dextents<int32_t, 1>;
+    threadgroup float xfer[TC_NSG][TC_BQ];
+    const int J = (int)P[0], H = (int)P[1], TJ = (int)P[2], I = (int)P[3];
+    const int ih = tgp.y, i = ih / H, h = ih - i * H, b = tgp.z;
+    const int q0 = (tgp.x * TC_NSG + sg) * TC_BQ;
+    if (q0 >= J) return;
+    auto tQ = tensor<device half, ext2, tensor_inline>(q + b * P[4] + i * P[5] + h * P[6], ext2(TC_DH, J),
+                                                       array<int32_t, 2>{1, (int)P[7]});
+    auto tK = tensor<device half, ext2, tensor_inline>(k + b * P[8] + i * P[9] + h * P[10], ext2(TC_DH, J),
+                                                       array<int32_t, 2>{1, (int)P[11]});
+    auto tV = tensor<device half, ext2, tensor_inline>(v + b * P[12] + i * P[13] + h * P[14], ext2(TC_DH, J),
+                                                       array<int32_t, 2>{1, (int)P[15]});
+    constexpr auto dS = matmul2d_descriptor(TC_BQ, TC_BK, TC_DH, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(TC_BQ, TC_DH, TC_BK, false, false, false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+    auto qs = tQ.slice(0, q0);
+    auto ks0 = tK.slice(0, 0);
+    auto vs0 = tV.slice(0, 0);
+    using PinT = decltype(opO.template get_left_input_cooperative_tensor<half, half, float>());
+    auto cO = opO.template get_destination_cooperative_tensor<PinT, decltype(vs0), float>();
+    #pragma unroll
+    for (uint16_t e = 0; e < cO.get_capacity(); ++e) if (cO.is_valid_element(e)) cO[e] = 0.0f;
+    auto mI = opS.template get_row_reduction_destination_cooperative_tensor<decltype(qs), decltype(ks0), float>();
+    auto lI = opS.template get_row_reduction_destination_cooperative_tensor<decltype(qs), decltype(ks0), float>();
+    #pragma unroll
+    for (uint16_t e = 0; e < mI.get_capacity(); ++e) if (mI.is_valid_element(e)) { mI[e] = -1.0e30f; lI[e] = 0.0f; }
+    device float* mrow = (device float*)mb + ((long)b * I + i) * TJ;
+    device float* trow = (device float*)tb + ((long)b * H + h) * (long)J * TJ + (long)q0 * TJ;
+    threadgroup float* xf = xfer[sg];
+    for (int k0 = 0; k0 < J; k0 += TC_BK) {
+        auto ks = tK.slice(0, k0);
+        auto cS = opS.template get_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+        opS.run(qs, ks, cS);
+        auto cB = opS.template get_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+        cB.load(tensor<device float, ext2, tensor_inline>(trow + k0, ext2(TJ - k0, J - q0), array<int32_t, 2>{1, TJ}));
+        auto cM = opS.template get_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+        cM.load(tensor<device float, ext2, tensor_inline>(mrow + k0, ext2(TJ - k0, J - q0), array<int32_t, 2>{1, 0}));
+        #pragma unroll
+        for (uint16_t e = 0; e < cS.get_capacity(); ++e)
+            if (cS.is_valid_element(e)) cS[e] = fma(cS[e], 1.4426950408889634f, cM[e]) + cB[e];
+        auto rmax = opS.template get_row_reduction_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+        reduce_rows(cS, rmax, reduction_operation::max, -1.0e30f);
+        auto fac = opS.template get_row_reduction_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+        #pragma unroll
+        for (uint16_t e = 0; e < rmax.get_capacity(); ++e) {
+            if (rmax.is_valid_element(e)) {
+                const float mn = max(mI[e], rmax[e]);
+                fac[e] = exp2(mI[e] - mn);
+                mI[e] = mn;
+            }
+        }
+        auto cP = opS.template get_destination_cooperative_tensor<decltype(qs), decltype(ks), half>();
+        #pragma unroll
+        for (uint16_t e = 0; e < cS.get_capacity(); ++e) {
+            if (cS.is_valid_element(e)) {
+                const float p = exp2(cS[e] - *mI.map_iterator(cS.get_iterator(e)));
+                cS[e] = p;
+                cP[e] = half(p);
+            }
+        }
+        auto rsum = opS.template get_row_reduction_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+        reduce_rows(cS, rsum, reduction_operation::sum, 0.0f);
+        #pragma unroll
+        for (uint16_t e = 0; e < lI.get_capacity(); ++e) if (lI.is_valid_element(e)) lI[e] = lI[e] * fac[e] + rsum[e];
+        fac.store(tensor<threadgroup float, ext1, tensor_inline>(xf, ext1(TC_BQ)));  // row factor -> O layout
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint16_t e = 0; e < cO.get_capacity(); ++e)
+            if (cO.is_valid_element(e)) cO[e] *= xf[cO.get_multidimensional_index(e)[1]];
+        auto pin = opO.template get_left_input_cooperative_tensor<half, half, float>(cP);
+        auto vs = tV.slice(0, k0);
+        opO.run(pin, vs, cO);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    lI.store(tensor<threadgroup float, ext1, tensor_inline>(xf, ext1(TC_BQ)));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const long ob = b * P[16] + i * P[17] + h * P[18], gb = b * P[20] + i * P[21] + h * P[22];
+    #pragma unroll
+    for (uint16_t e = 0; e < cO.get_capacity(); ++e) {
+        if (cO.is_valid_element(e)) {
+            auto idx = cO.get_multidimensional_index(e);
+            const int d = idx[0], m = idx[1], qq = q0 + m;
+            if (qq < J) {
+                float o = cO[e] / xf[m];
+                o /= 1.0f + exp(-float(g[gb + (long)qq * P[23] + d]));
+                const long off = ob + (long)qq * P[19] + d;
+                const half hv = half(o);
+                out[off] = hv;
+                if (P[24]) olo[off] = half(o - float(hv));
+            }
+        }
+    }
+}
+
+
+#define TC_INST_ATT(NAME, DH) template [[host_name(NAME)]] kernel void tri_attn_ct<DH>( \
+    device half*, device half*, device half*, device const float*, device const float*, device half*, \
+    constant long*, device half*, device half*, uint3, ushort);
+TC_INST_ATT("tri_attn_ct", 32)
+TC_INST_ATT("tok_attn_ct_48", 48)
+
 """
 
 _LIB = None
@@ -604,6 +724,53 @@ def _attn_half() -> str:
     return {"1": "f32", "f32": "f32", "f16": "f16"}.get(v, "")
 
 
+# Triangle attention core on tensor ops with cooperative-tensor softmax (tri_attn_ct; fp16 S/P operands,
+# fp32 softmax and accumulation). Only with fp16 attention inputs (_attn_half() == "f32"); default on there,
+# BOLTZ_MPS_ATTN_TC=0 turns it off.
+ATTN_TC_ENV_VAR = "BOLTZ_MPS_ATTN_TC"
+_MASK_CACHE: list = [None, {}]  # [weakref to the last pair mask, {(starting, inf, tj, version): mask bias}]
+
+
+def _attn_tc() -> bool:
+    return os.environ.get(ATTN_TC_ENV_VAR, "1").strip().lower() not in ("0", "off", "false")
+
+
+def _tc_mask_bias(mask: torch.Tensor, starting: bool, inf: float, tj: int) -> torch.Tensor:
+    """fp32 [B, I, tj] = log2(e) * inf * (mask - 1) in the attention's row/key order, -1e30 past J.
+
+    The pair mask is the same tensor for every pairformer layer, so the last one's biases are cached.
+    """
+    ref = _MASK_CACHE[0]
+    if ref is None or ref() is not mask:
+        _MASK_CACHE[0], _MASK_CACHE[1] = weakref.ref(mask), {}
+    key = (starting, float(inf), tj, -1 if mask.is_inference() else mask._version)
+    hit = _MASK_CACHE[1].get(key)
+    if hit is not None:
+        return hit
+    mv = mask if starting else mask.transpose(-1, -2)
+    B, I, J = mv.shape
+    mb = torch.full((B, I, tj), -1.0e30, device=mask.device, dtype=torch.float32)
+    mb[..., :J] = (mv.float() - 1.0) * (inf * 1.4426950408889634)
+    _MASK_CACHE[1][key] = mb
+    return mb
+
+
+def tri_attention_ct(q, k, v, g, mb, tb, transpose_out=False, write_lo=False):  # noqa: ANN001, ANN201
+    """sigmoid(g) * attention for fp16 q/k/v/g [B, I, H, J, 32] as split fp16 (hi, lo) [B, I, J, H*32]."""
+    B, I, H, J, D = q.shape
+    TJ = tb.shape[-1]
+    assert D == 32 and TJ % 32 == 0 and TJ >= J and mb.shape == (B, I, TJ) and tb.shape == (B, H, J, TJ)
+    hi = torch.empty((B, I, J, H, D), device=q.device, dtype=torch.float16)
+    lo = torch.empty_like(hi) if write_lo else hi
+    hv = (hi.transpose(1, 2) if transpose_out else hi).transpose(-2, -3)
+    s4 = lambda t: list(t.stride()[:4])  # noqa: E731
+    P = [J, H, TJ, I] + s4(q) + s4(k) + s4(v) + s4(hv) + s4(g) + [int(write_lo)]
+    per = 16 * 4
+    _lib().tri_attn_ct(q, k, v, mb, tb, hi, P, g, lo, threads=(((J + per - 1) // per) * 128, I * H, B),
+                       group_size=(128, 1, 1))
+    return hi.view(B, I, J, H * D), lo.view(B, I, J, H * D)
+
+
 def gemm_swiglu(xs, ws, cfg=None):  # noqa: ANN001, ANN201
     xh, xl = xs
     wh, wl = ws
@@ -705,11 +872,12 @@ def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001
         module.__dict__["_split_att_cache"] = hit
     _, win, wo, win4, wtri = hit
     HD = H * Dh
-    mask_bias = module.inf * (mv[..., :, None, None, :] - 1)
     x3 = xv[0]
     half_mt = _attn_half() if H == 4 and _ln128_ok(x3) else ""
+    tc = half_mt == "f32" and Dh == 32 and _attn_tc()
     if H == 4 and _ln128_ok(x3):  # triangle bias from the LayerNorm kernel; q/k/v/g GEMM exactly 4 * 128 wide
-        xh, xl, tb = ln_split_tri(x3, ln.weight, ln.bias, ln.eps, wtri, mps_kernel.key_pad(N))
+        jp = (N + 31) // 32 * 32 if tc else mps_kernel.key_pad(N)
+        xh, xl, tb = ln_split_tri(x3, ln.weight, ln.bias, ln.eps, wtri, jp)
         y = gemm_h((xh, xl), win4) if half_mt else gemm((xh, xl), win4)  # [R, 4 * HD]
         tri_bias, tb_prepped = None, tb
     else:
@@ -718,10 +886,16 @@ def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001
         tri_bias, tb_prepped = y.view(B, N, N, -1)[..., 4 * HD:].permute(0, 3, 1, 2).unsqueeze(1), None
     y5 = y.view(B, N, N, -1)
     q, k, v, g = (y5[..., i * HD:(i + 1) * HD].unflatten(-1, (H, Dh)).transpose(-2, -3) for i in range(4))
-    hh, hl = mps_kernel.tri_attention_gated_split(
-        q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting, write_lo=_p([])[7] == 1,
-        tri_bias_prepped=tb_prepped, half_mt=half_mt or "f32",
-    )
+    if tc:
+        mb = _tc_mask_bias(mask, module.starting, module.inf, tb_prepped.shape[-1])
+        hh, hl = tri_attention_ct(q, k, v, g, mb, tb_prepped, transpose_out=not module.starting,
+                                  write_lo=_p([])[7] == 1)
+    else:
+        mask_bias = module.inf * (mv[..., :, None, None, :] - 1)
+        hh, hl = mps_kernel.tri_attention_gated_split(
+            q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting, write_lo=_p([])[7] == 1,
+            tri_bias_prepped=tb_prepped, half_mt=half_mt or "f32",
+        )
     hh, hl = hh.view(R, HD), hl.view(R, HD)
     res = None
     if residual:

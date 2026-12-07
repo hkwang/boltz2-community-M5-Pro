@@ -197,3 +197,24 @@ def test_pair_bias_ln_proj(n, monkeypatch):
     assert out.shape == ref.shape == (1, 16, n, n)
     e_fused, e_fp32 = _rel(out.cpu(), cpu), _rel(ref.cpu(), cpu)
     assert e_fused < 4e-6 and e_fused < 4 * e_fp32 + 1e-7, (e_fused, e_fp32)
+
+
+@pytest.mark.parametrize("cls", [TriangleAttentionStartingNode, TriangleAttentionEndingNode])
+@pytest.mark.parametrize("n", [37, 70])
+def test_triangle_attention_tensor_op_core(cls, n, monkeypatch):
+    """Single-product mode: the tensor-op attention core (BOLTZ_MPS_ATTN_TC) is as accurate as the simdgroup one."""
+    m = _randomize(cls(128, 32, 4, inf=1e9)).to("mps").eval()
+    x = torch.randn(1, n, n, 128, device="mps")
+    mask = (torch.rand(1, n, n, device="mps") > 0.1).float()
+    monkeypatch.setenv(mps_split_gemm.ENV_VAR, "1")
+    monkeypatch.setenv(mps_split_gemm.TERMS_ENV_VAR, "1")
+    with torch.no_grad():
+        cpu = m.cpu()(x.cpu(), mask.cpu())
+        m.to("mps")
+        errs = {}
+        for tc in ("0", "1"):
+            monkeypatch.setenv(mps_split_gemm.ATTN_TC_ENV_VAR, tc)
+            errs[tc] = _rel(m(x, mask).cpu(), cpu)
+        with torch.inference_mode():  # inference tensors carry no version counter
+            assert _rel(m(x.clone(), mask.clone()).cpu(), cpu) == pytest.approx(errs["1"], rel=1e-3)
+    assert errs["1"] < 2e-3 and errs["1"] < 1.5 * errs["0"], errs
