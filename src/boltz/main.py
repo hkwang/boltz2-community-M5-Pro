@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import math
 import os
 import pickle
@@ -1154,6 +1155,28 @@ def _records_with_stereocenters(processed: "BoltzProcessedInput") -> list[str]:
     return flagged
 
 
+@functools.cache
+def _keep_on_device_strategy():  # noqa: ANN202
+    """Single-device strategy class whose teardown leaves the model on the device.
+
+    Lightning's teardown copies the whole model back to the CPU after every
+    predict call. On MPS that copy is wasted work at the end of a CLI run, and
+    an in-process caller that predicts again would have to move the weights
+    back (and re-specialize compiled graphs). Everything else in teardown runs.
+    """
+    from pytorch_lightning.strategies import SingleDeviceStrategy
+
+    class KeepOnDeviceStrategy(SingleDeviceStrategy):
+        def teardown(self) -> None:
+            module, self._lightning_module = self._lightning_module, None
+            try:
+                super().teardown()
+            finally:
+                self._lightning_module = module
+
+    return KeepOnDeviceStrategy
+
+
 @cli.command(context_settings={"show_default": True})
 @click.argument("data", type=click.Path(exists=True))
 @click.option(
@@ -1795,6 +1818,8 @@ def predict(  # noqa: C901, PLR0915, PLR0912
                 )
         elif accelerator == "xpu":
             phase_strategy = SingleDeviceStrategy(device=torch.device("xpu", xpu_index))
+        elif accelerator == "mps":
+            phase_strategy = _keep_on_device_strategy()(device=torch.device("mps", 0))
         return Trainer(
             default_root_dir=out_dir,
             strategy=phase_strategy,
