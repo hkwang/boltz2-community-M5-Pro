@@ -92,7 +92,7 @@ class Transition(nn.Module):
             return x_out
 
     @torch.compiler.disable
-    def _mps_split_forward(self, x: Tensor) -> Tensor:
+    def _mps_split_forward(self, x: Tensor, residual: bool = False) -> Tensor:
         """fp32-accurate MPS path: fused LN, split-fp16 GEMMs with a SwiGLU epilogue."""
         key = (self.fc1.weight._version, self.fc2.weight._version, self.fc3.weight._version)
         cached = getattr(self, "_split_cache", None)
@@ -107,5 +107,5 @@ class Transition(nn.Module):
             x2 = x2.contiguous()
         xs = mps_split_gemm.ln_split(x2, self.norm.weight, self.norm.bias, self.norm.eps)
         hs = mps_split_gemm.gemm_swiglu(xs, w12s)
-        y = mps_split_gemm.gemm(hs, w3s)
+        y = mps_split_gemm.gemm(hs, w3s, residual=x2 if residual else None)
         return y.view(*shape[:-1], y.shape[-1])

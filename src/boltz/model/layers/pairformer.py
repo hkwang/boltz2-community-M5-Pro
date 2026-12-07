@@ -5,6 +5,7 @@ import torch
 from torch import Tensor, nn
 
 from boltz.data import const
+from boltz.model.layers import mps_split_gemm
 from boltz.model.layers.attentionv2 import AttentionPairBias
 from boltz.model.layers.dropout import get_dropout_mask
 from boltz.model.layers.transition import Transition
@@ -46,6 +47,39 @@ def compiled_layer_forward(layer_cls: type, device: torch.device):
     return fn
 
 
+
+def _split_pair_stack_ok(layer: nn.Module, z: Tensor, other_kernels: bool) -> bool:
+    """Eval-mode fp32 MPS pair stack served by the split-fp16 kernels (BOLTZ_MPS_SPLIT_GEMM=1)."""
+    return (
+        not other_kernels
+        and not layer.training
+        and z.is_mps
+        and z.dtype == torch.float32
+        and z.dim() == 4
+        and z.shape[0] == 1
+        and z.shape[-1] == 128
+        and layer.tri_att_start.mha.c_hidden == 32
+        and not torch.is_autocast_enabled("mps")
+        and not torch.is_grad_enabled()
+        and mps_split_gemm.enabled()
+    )
+
+
+def _split_pair_stack(layer: nn.Module, z: Tensor, pair_mask: Tensor) -> Tensor:
+    """The pair stack with each residual update fused into its output projection.
+
+    Eval-mode dropout masks are all ones; they are still drawn so the RNG stream matches the stock path.
+    """
+    get_dropout_mask(layer.dropout, z, layer.training)
+    z = mps_split_gemm.triangle_mult(layer.tri_mul_out, z, pair_mask, outgoing=True, residual=True)
+    get_dropout_mask(layer.dropout, z, layer.training)
+    z = mps_split_gemm.triangle_mult(layer.tri_mul_in, z, pair_mask, outgoing=False, residual=True)
+    get_dropout_mask(layer.dropout, z, layer.training)
+    z = mps_split_gemm.triangle_attention(layer.tri_att_start, z, pair_mask, residual=True)
+    get_dropout_mask(layer.dropout, z, layer.training, columnwise=True)
+    z = mps_split_gemm.triangle_attention(layer.tri_att_end, z, pair_mask, residual=True)
+    return layer.transition_z._mps_split_forward(z, residual=True)
+
 class PairformerLayer(nn.Module):
     """Pairformer module."""
 
@@ -85,18 +119,16 @@ class PairformerLayer(nn.Module):
             nn.LayerNorm(token_s) if self.post_layer_norm else nn.Identity()
         )
 
-    def forward(
+    def _pair_stack(
         self,
-        s: Tensor,
         z: Tensor,
-        mask: Tensor,
         pair_mask: Tensor,
-        chunk_size_tri_attn: Optional[int] = None,
-        use_kernels: bool = False,
-        use_cuequiv_mul: bool = False,
-        use_cuequiv_attn: bool = False,
-        use_flash_attn: bool = False,
-    ) -> tuple[Tensor, Tensor]:
+        chunk_size_tri_attn: Optional[int],
+        use_kernels: bool,
+        use_cuequiv_mul: bool,
+        use_cuequiv_attn: bool,
+        use_flash_attn: bool,
+    ) -> Tensor:
         # Compute pairwise stack
         dropout = get_dropout_mask(self.dropout, z, self.training)
         z = z + dropout * self.tri_mul_out(
@@ -127,6 +159,27 @@ class PairformerLayer(nn.Module):
         )
 
         z = z + self.transition_z(z)
+        return z
+
+    def forward(
+        self,
+        s: Tensor,
+        z: Tensor,
+        mask: Tensor,
+        pair_mask: Tensor,
+        chunk_size_tri_attn: Optional[int] = None,
+        use_kernels: bool = False,
+        use_cuequiv_mul: bool = False,
+        use_cuequiv_attn: bool = False,
+        use_flash_attn: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        # Compute pairwise stack
+        if _split_pair_stack_ok(self, z, use_kernels or use_cuequiv_mul or use_cuequiv_attn or use_flash_attn):
+            z = _split_pair_stack(self, z, pair_mask)
+        else:
+            z = self._pair_stack(
+                z, pair_mask, chunk_size_tri_attn, use_kernels, use_cuequiv_mul, use_cuequiv_attn, use_flash_attn
+            )
 
         # Compute sequence stack
         if use_flash_attn:
@@ -281,15 +334,15 @@ class PairformerNoSeqLayer(nn.Module):
 
         self.transition_z = Transition(token_z, token_z * 4)
 
-    def forward(
+    def _pair_stack(
         self,
         z: Tensor,
         pair_mask: Tensor,
-        chunk_size_tri_attn: Optional[int] = None,
-        use_kernels: bool = False,
-        use_cuequiv_mul: bool = False,
-        use_cuequiv_attn: bool = False,
-        use_flash_attn: bool = False,
+        chunk_size_tri_attn: Optional[int],
+        use_kernels: bool,
+        use_cuequiv_mul: bool,
+        use_cuequiv_attn: bool,
+        use_flash_attn: bool,
     ) -> Tensor:
         # Compute pairwise stack
         dropout = get_dropout_mask(self.dropout, z, self.training)
@@ -321,6 +374,25 @@ class PairformerNoSeqLayer(nn.Module):
         )
 
         z = z + self.transition_z(z)
+        return z
+
+    def forward(
+        self,
+        z: Tensor,
+        pair_mask: Tensor,
+        chunk_size_tri_attn: Optional[int] = None,
+        use_kernels: bool = False,
+        use_cuequiv_mul: bool = False,
+        use_cuequiv_attn: bool = False,
+        use_flash_attn: bool = False,
+    ) -> Tensor:
+        # Compute pairwise stack
+        if _split_pair_stack_ok(self, z, use_kernels or use_cuequiv_mul or use_cuequiv_attn or use_flash_attn):
+            z = _split_pair_stack(self, z, pair_mask)
+        else:
+            z = self._pair_stack(
+                z, pair_mask, chunk_size_tri_attn, use_kernels, use_cuequiv_mul, use_cuequiv_attn, use_flash_attn
+            )
         return z
 
 

@@ -79,12 +79,13 @@ kernel void ln_split(device const float* x [[buffer(0)]], device const float* w 
     }
 }
 
-// Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off)
+// Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off), 5 add residual Rz
 template <int BM, int BN>
 kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
                        device half* Wh [[buffer(2)]], device half* Wl [[buffer(3)]],
                        device float* Y [[buffer(4)]], device const float* bias [[buffer(5)]],
-                       constant long* P [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+                       constant long* P [[buffer(6)]], device const float* Rz [[buffer(7)]],
+                       uint2 tgid [[threadgroup_position_in_grid]]) {
     const int M = (int)P[0], N = (int)P[1], K = (int)P[2];
     auto tXh = mat(Xh, K, M); auto tXl = mat(Xl, K, M); auto tWh = mat(Wh, K, N); auto tWl = mat(Wl, K, N);
     constexpr auto d = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
@@ -105,7 +106,8 @@ kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
             if (n < N && m < M) {
                 const long T = P[4];  // >0: rows are (a, b) of a T x T grid, write row (b, a)
                 const long mo = T > 0 ? (long)(m % T) * T + m / T : (long)m;
-                Y[mo * N + n] = c[i] + (hb ? bias[n] : 0.0f);
+                const float y = c[i] + (hb ? bias[n] : 0.0f);
+                Y[mo * N + n] = P[5] ? Rz[mo * N + n] + y : y;
             }
         }
     }
@@ -251,13 +253,13 @@ kernel void ln_cm_split(device const float* x [[buffer(0)]], device const float*
 }
 
 // gate_out: Y[m, n] = (A[m] . Wp[n]) * sigmoid(X[m] . Wg[n]); A, X split [M, K]; W = [Wp; Wg] ([2N, K]).
-// P: 0 M, 1 N, 2 K
+// P: 0 M, 1 N, 2 K, 3 add residual Rz
 template <int BM, int BN>
 kernel void gate_out(device half* Ah [[buffer(0)]], device half* Al [[buffer(1)]],
                      device half* Xh [[buffer(2)]], device half* Xl [[buffer(3)]],
                      device half* Wh [[buffer(4)]], device half* Wl [[buffer(5)]],
                      device float* Y [[buffer(6)]], constant long* P [[buffer(7)]],
-                     uint2 tgid [[threadgroup_position_in_grid]]) {
+                     device const float* Rz [[buffer(8)]], uint2 tgid [[threadgroup_position_in_grid]]) {
     const int M = (int)P[0], N = (int)P[1], K = (int)P[2];
     auto tAh = mat(Ah, K, M); auto tAl = mat(Al, K, M); auto tXh = mat(Xh, K, M); auto tXl = mat(Xl, K, M);
     auto tWh = mat(Wh, K, 2 * N); auto tWl = mat(Wl, K, 2 * N);
@@ -278,12 +280,16 @@ kernel void gate_out(device half* Ah [[buffer(0)]], device half* Al [[buffer(1)]
         if (cp.is_valid_element(i)) {
             auto idx = cp.get_multidimensional_index(i);
             const int n = n0 + idx[0], m = m0 + idx[1];
-            if (n < N && m < M) Y[(long)m * N + n] = cp[i] * (1.0f / (1.0f + exp(-cg[i])));
+            if (n < N && m < M) {
+                const float y = cp[i] * (1.0f / (1.0f + exp(-cg[i])));
+                const long o = (long)m * N + n;
+                Y[o] = P[3] ? Rz[o] + y : y;
+            }
         }
     }
 }
 template [[host_name("gate_in_cm_64_64")]] kernel void gate_in_cm<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device const float*, constant long*, uint2);
-template [[host_name("gate_out_64_64")]] kernel void gate_out<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device float*, constant long*, uint2);
+template [[host_name("gate_out_64_64")]] kernel void gate_out<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device float*, constant long*, device const float*, uint2);
 
 
 // H = O * sigmoid(G) as split halves; O [R, C] contiguous, G rows with stride gs. P: 0 R, 1 C, 2 gs
@@ -298,7 +304,7 @@ kernel void gate_split(device const float* O [[buffer(0)]], device const float* 
 }
 
 #define INST(BM, BN) \
-template [[host_name("gemm_split_" #BM "_" #BN)]] kernel void gemm_split<BM, BN>(device half*, device half*, device half*, device half*, device float*, device const float*, constant long*, uint2); \
+template [[host_name("gemm_split_" #BM "_" #BN)]] kernel void gemm_split<BM, BN>(device half*, device half*, device half*, device half*, device float*, device const float*, constant long*, device const float*, uint2); \
 template [[host_name("gemm_swiglu_split_" #BM "_" #BN)]] kernel void gemm_swiglu_split<BM, BN>(device half*, device half*, device half*, device half*, device half*, device half*, constant long*, uint2);
 INST(64, 64)
 INST(64, 32)
@@ -381,8 +387,11 @@ def _grid(M, N, bm, bn):  # noqa: ANN001, ANN202, N803
     return dict(threads=(((N + bn - 1) // bn) * 128, (M + bm - 1) // bm, 1), group_size=(128, 1, 1))
 
 
-def gemm(xs, ws, bias=None, cfg=None, row_transpose=0):  # noqa: ANN001, ANN201
-    """fp32 [M, N] = X W^T (+ bias). row_transpose=T > 0: rows are a T x T grid written transposed."""
+def gemm(xs, ws, bias=None, cfg=None, row_transpose=0, residual=None):  # noqa: ANN001, ANN201
+    """fp32 [M, N] = (residual +) X W^T (+ bias). row_transpose=T > 0: rows are a T x T grid written transposed.
+
+    residual: contiguous fp32 [M, N] (in output row order) added in the epilogue.
+    """
     xh, xl = xs
     wh, wl = ws
     M, K = xh.shape
@@ -391,7 +400,8 @@ def gemm(xs, ws, bias=None, cfg=None, row_transpose=0):  # noqa: ANN001, ANN201
     y = torch.empty((M, N), device=xh.device, dtype=torch.float32)
     getattr(_lib(), f"gemm_split_{bm}_{bn}")(
         xh, xl, wh, wl, y, bias if bias is not None else y,
-        [M, N, K, int(bias is not None), int(row_transpose)], **_grid(M, N, bm, bn)
+        [M, N, K, int(bias is not None), int(row_transpose), int(residual is not None)],
+        residual if residual is not None else y, **_grid(M, N, bm, bn)
     )
     return y
 
@@ -434,8 +444,11 @@ def _split_cat(module, names):  # noqa: ANN001, ANN202
 
 
 @torch.compiler.disable
-def triangle_mult(module, x, mask, outgoing: bool):  # noqa: ANN001, ANN201
-    """Boltz triangle multiplication (B=1, D=128), fp32-accurate via split-fp16 tensor ops."""
+def triangle_mult(module, x, mask, outgoing: bool, residual: bool = False):  # noqa: ANN001, ANN201
+    """Boltz triangle multiplication (B=1, D=128), fp32-accurate via split-fp16 tensor ops.
+
+    residual=True returns x + update (the Pairformer residual step) from the output epilogue.
+    """
     B, N, N2, D = x.shape
     assert B == 1 and N == N2 and D == 128
     R = N * N
@@ -461,13 +474,13 @@ def triangle_mult(module, x, mask, outgoing: bool):  # noqa: ANN001, ANN201
                     threads=(((R + 31) // 32) * 128, 1, 1), group_size=(128, 1, 1))
     wout = _split_cat(module, ("p_out", "g_out"))
     y = torch.empty((R, D), device=x.device, dtype=torch.float32)
-    lib.gate_out_64_64(hs_h, hs_l, xs[0], xs[1], wout[0], wout[1], y, [R, D, D],
+    lib.gate_out_64_64(hs_h, hs_l, xs[0], xs[1], wout[0], wout[1], y, [R, D, D, int(residual)], x2 if residual else y,
                        threads=(((D + 63) // 64) * 128, (R + 63) // 64, 1), group_size=(128, 1, 1))
     return y.view(B, N, N, D)
 
 
 @torch.compiler.disable
-def triangle_attention(module, x, mask):  # noqa: ANN001, ANN201
+def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001, ANN201
     """Boltz TriangleAttention (B=1, C=128, 4 heads x 32) with split-fp16 projections; fp32 core kernel."""
     from boltz.model.layers.triangular_attention import mps_kernel
 
@@ -502,7 +515,12 @@ def triangle_attention(module, x, mask):  # noqa: ANN001, ANN201
     g = y5[..., 3 * HD:4 * HD].unflatten(-1, (H, Dh)).transpose(-2, -3)
     hh, hl = mps_kernel.tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting)
     hh, hl = hh.view(R, HD), hl.view(R, HD)
-    out = gemm((hh, hl), wo)
+    res = None
+    if residual:
+        res = x.reshape(R, C)
+        if not res.is_contiguous():
+            res = res.contiguous()
+    out = gemm((hh, hl), wo, residual=res)
     return out.view(B, N, N, C)
 
 

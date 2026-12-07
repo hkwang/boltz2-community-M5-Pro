@@ -105,3 +105,28 @@ def test_grad_mode_uses_stock_path(monkeypatch):
     x = torch.randn(1, 9, 9, 128, device="mps", requires_grad=True)
     m(x).sum().backward()  # the split kernels have no autograd; grad mode must bypass them
     assert x.grad is not None
+
+
+@pytest.mark.parametrize("seq", [True, False])
+def test_pairformer_layer_fused_residuals(seq, monkeypatch):
+    from boltz.model.layers.pairformer import PairformerLayer, PairformerNoSeqLayer
+
+    torch.manual_seed(0)
+    n = 45
+    layer = PairformerLayer(64, 128, 4) if seq else PairformerNoSeqLayer(128)
+    layer = _randomize(layer).to("mps").eval()
+    z = torch.randn(1, n, n, 128, device="mps")
+    pair_mask = (torch.rand(1, n, n, device="mps") > 0.1).float()
+    with torch.no_grad():
+        outs = {}
+        for flag in ("0", "1"):
+            monkeypatch.setenv(mps_split_gemm.ENV_VAR, flag)
+            torch.mps.manual_seed(1)
+            if seq:
+                s = torch.randn(1, n, 64, device="mps")
+                outs[flag] = layer(s, z, torch.ones(1, n, device="mps"), pair_mask)[1]
+            else:
+                outs[flag] = layer(z, pair_mask)
+            outs[flag + "rng"] = torch.rand(4, device="mps")  # same RNG consumption on both paths
+    assert _rel(outs["1"].cpu(), outs["0"].cpu()) < 2e-5
+    assert torch.equal(outs["0rng"], outs["1rng"])
