@@ -287,7 +287,7 @@ kernel void gate_in_cm(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
 
 // contract: for channel c (grid z), C[c][i*N + j] = sum_k A_c . B_c with A = G[c], B = G[D + c] ([N*N] each).
 // outgoing (TL=false, TR=true): A[i][k], B[j][k]. incoming (TL=true, TR=false): A[k][i], B[k][j]. P: 0 N, 1 D
-template <bool TL, bool TR>
+template <bool TL, bool TR, int BI, int BJ>
 kernel void tri_contract(device half* Gh [[buffer(0)]], device half* Gl [[buffer(1)]],
                          device float* C [[buffer(2)]], constant long* P [[buffer(3)]],
                          uint3 tgid [[threadgroup_position_in_grid]]) {
@@ -296,28 +296,24 @@ kernel void tri_contract(device half* Gh [[buffer(0)]], device half* Gl [[buffer
     device half* ah = Gh + tgid.z * NN; device half* al = Gl + tgid.z * NN;
     device half* bh = Gh + (D + tgid.z) * NN; device half* bl = Gl + (D + tgid.z) * NN;
     auto tAh = mat(ah, N, N); auto tAl = mat(al, N, N); auto tBh = mat(bh, N, N); auto tBl = mat(bl, N, N);
-    constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), TL, TR, false,
+    constexpr auto d = matmul2d_descriptor(BI, BJ, static_cast<int>(dynamic_extent), TL, TR, false,
                                            matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<d, execution_simdgroups<4>> op;
-    const int i0 = tgid.y * 64, j0 = tgid.x * 64;
+    const int i0 = tgid.y * BI, j0 = tgid.x * BJ;
     auto a_h = TL ? tAh.slice(i0, 0) : tAh.slice(0, i0); auto a_l = TL ? tAl.slice(i0, 0) : tAl.slice(0, i0);
     auto b_h = TR ? tBh.slice(0, j0) : tBh.slice(j0, 0); auto b_l = TR ? tBl.slice(0, j0) : tBl.slice(j0, 0);
     auto c = op.template get_destination_cooperative_tensor<decltype(a_h), decltype(b_h), float>();
 #pragma unroll
     for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = 0.0f;
     if (P[7]) { op.run(a_l, b_h, c); op.run(a_h, b_l, c); } op.run(a_h, b_h, c);
-    device float* out = C + tgid.z * NN;
-#pragma unroll
-    for (uint16_t i = 0; i < c.get_capacity(); ++i) {
-        if (c.is_valid_element(i)) {
-            auto idx = c.get_multidimensional_index(i);
-            const int j = j0 + idx[0], ii = i0 + idx[1];
-            if (j < N && ii < N) out[(long)ii * N + j] = c[i];
-        }
-    }
+    // tensor-op store of the row-major [i][j] tile (bitwise equal to scalar stores, faster)
+    c.store(tensor<device float, ext2, tensor_inline>(C + tgid.z * NN, ext2(N, N)).slice(j0, i0));
 }
-template [[host_name("tri_contract_out")]] kernel void tri_contract<false, true>(device half*, device half*, device float*, constant long*, uint3);
-template [[host_name("tri_contract_in")]] kernel void tri_contract<true, false>(device half*, device half*, device float*, constant long*, uint3);
+#define TC_INST(BI, BJ) \
+template [[host_name("tri_contract_out_" #BI "_" #BJ)]] kernel void tri_contract<false, true, BI, BJ>(device half*, device half*, device float*, constant long*, uint3); \
+template [[host_name("tri_contract_in_" #BI "_" #BJ)]] kernel void tri_contract<true, false, BI, BJ>(device half*, device half*, device float*, constant long*, uint3);
+TC_INST(64, 64)
+TC_INST(32, 128)
 
 // LayerNorm of a channel-major fp32 [128][R] into row-major split [R][128]; 32 rows per threadgroup of 128.
 kernel void ln_cm_split(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
@@ -416,7 +412,7 @@ _LIB = None
 # Tiles (rows x cols per threadgroup, 4 simdgroups). Single-product mode uses 32 x 128: 10-30% faster on the
 # pair-stack shapes and bitwise identical to 64 x 64 there (bench/kernels/split/sweep_split_tiles.py). The
 # 3-product (fp32-accurate) mode keeps 64 x 64: other tiles change some results in the last fp32 bit.
-CFG = {"gemm": (64, 64), "swiglu": (64, 64), "gemm_h": (64, 64), "gate_in": (64, 64), "gate_out": (64, 64)}
+CFG = {"gemm": (64, 64), "swiglu": (64, 64), "gemm_h": (64, 64), "gate_in": (64, 64), "gate_out": (64, 64), "contract": (64, 64)}
 CFG_SINGLE = {k: (32, 128) for k in CFG}
 
 
@@ -621,9 +617,9 @@ def triangle_mult(module, x, mask, outgoing: bool, residual: bool = False):  # n
     getattr(lib, f"gate_in_cm_{bw}_{bx}")(xs[0], xs[1], win[0], win[1], gh, gl, m, _p([R, F, D]),
                                           threads=(((R + bx - 1) // bx) * 128, (F + bw - 1) // bw, 1), group_size=(128, 1, 1))
     c = torch.empty((D, R), device=x.device, dtype=torch.float32)
-    fn = lib.tri_contract_out if outgoing else lib.tri_contract_in
-    t = (N + 63) // 64
-    fn(gh, gl, c, _p([N, D]), threads=(t * 128, t, D), group_size=(128, 1, 1))
+    bi, bj = _cfg("contract")
+    fn = getattr(lib, f"tri_contract_{'out' if outgoing else 'in'}_{bi}_{bj}")
+    fn(gh, gl, c, _p([N, D]), threads=(((N + bj - 1) // bj) * 128, (N + bi - 1) // bi, D), group_size=(128, 1, 1))
     hs_h = torch.empty((R, D), device=x.device, dtype=torch.float16)
     hs_l = torch.empty_like(hs_h)
     lib.ln_cm_split(c, module.norm_out.weight, module.norm_out.bias, hs_h, hs_l, _p([R]), float(module.norm_out.eps),
