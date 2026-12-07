@@ -206,7 +206,12 @@ class _FreshProcessInputs:
 
 
 def _input_worker_init() -> None:
-    import boltz.main  # noqa: F401  (pay the imports before a request arrives)
+    # Pay the imports of input processing before a request arrives.
+    import boltz.data.parse.a3m
+    import boltz.data.parse.csv
+    import boltz.data.parse.fasta
+    import boltz.data.parse.yaml
+    import boltz.main  # noqa: F401
 
 
 def _input_worker_run(process, data: list, states: tuple):  # noqa: ANN001, ANN202

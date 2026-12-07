@@ -299,7 +299,7 @@
     "model/potentials/schedules.py": "3c4fe0ca97a122e8d3148dc7e5401b2ac1b112f3806a2e98351d719086e9534f",
     "scripts/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "scripts/fix_macos_libomp.py": "16320ca6be6a6df00cb0ec656e27554cbe3d3ab227164f9a10b3e821f6930e40",
-    "serve.py": "375ffd2d596595b30723abd88cdaa366d1d403bc0bbc55a8984348da08c84366",
+    "serve.py": "e02c33031603e8fd8d66d86e77c817ee975b5eb7467bef4dbc0021cb719fcbed",
     "upstream/__init__.py": "cb24737d484ed7e126729a82bd01f14b110a2f498dca8e8dfdeda1e9335be4f6",
     "upstream/__main__.py": "ec428a0a4cb20dfff18d98989480f490e36bfe1fc1d74d002892c8c1281aa9a9",
     "upstream/blackwell.py": "11cb1d6419ef0c13f3ca1ed057afeeea24b188695c75cbcfa69c239d4c669778",
