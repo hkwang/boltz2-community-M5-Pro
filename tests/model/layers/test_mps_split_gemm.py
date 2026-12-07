@@ -130,3 +130,28 @@ def test_pairformer_layer_fused_residuals(seq, monkeypatch):
             outs[flag + "rng"] = torch.rand(4, device="mps")  # same RNG consumption on both paths
     assert _rel(outs["1"].cpu(), outs["0"].cpu()) < 2e-5
     assert torch.equal(outs["0rng"], outs["1rng"])
+
+
+@pytest.mark.parametrize("which", ["transition", "mul_out", "mul_in", "att_start", "att_end"])
+def test_single_product_mode_close_to_fp32(which, monkeypatch):
+    """BOLTZ_MPS_SPLIT_TERMS=1 (fp16 operands, fp32 accumulation): fp16-level agreement, no lo reads."""
+    n = 50
+    mods = {
+        "transition": lambda: Transition(128, 512),
+        "mul_out": lambda: TriangleMultiplicationOutgoing(128),
+        "mul_in": lambda: TriangleMultiplicationIncoming(128),
+        "att_start": lambda: TriangleAttentionStartingNode(128, 32, 4, inf=1e9),
+        "att_end": lambda: TriangleAttentionEndingNode(128, 32, 4, inf=1e9),
+    }
+    m = _randomize(mods[which]()).to("mps").eval()
+    x = torch.randn(1, n, n, 128, device="mps")
+    mask = (torch.rand(1, n, n, device="mps") > 0.1).float()
+    args = (x,) if which == "transition" else (x, mask)
+    with torch.no_grad():
+        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "0")
+        ref = m(*args)
+        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "1")
+        monkeypatch.setenv(mps_split_gemm.TERMS_ENV_VAR, "1")
+        out = m(*args)
+    err = _rel(out.cpu(), ref.cpu())
+    assert 1e-6 < err < 5e-3, err  # visibly reduced precision, but fp16-level

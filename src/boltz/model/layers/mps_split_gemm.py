@@ -82,9 +82,31 @@ kernel void ln_split(device const float* x [[buffer(0)]], device const float* w 
         int c = tid + e * LN_TG;
         if (c < D) {
             float y = (v[e] - mean) * rstd * w[c] + b[c];
-            half h = half(y); long o = (long)row * D + c; hi[o] = h; lo[o] = half(y - float(h));
+            half h = half(y); long o = (long)row * D + c; hi[o] = h; if (P[7]) lo[o] = half(y - float(h));
         }
     }
+}
+
+
+// LayerNorm for D == 128: one simdgroup per row (4 floats per lane), 8 rows per threadgroup. P as ln_split.
+kernel void ln_split128(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                        device const float* b [[buffer(2)]], device half* hi [[buffer(3)]],
+                        device half* lo [[buffer(4)]], constant long* P [[buffer(5)]],
+                        constant float& eps [[buffer(6)]],
+                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    const long row = (long)tg * 8 + sg;
+    const long R = P[3] * P[4];
+    if (row >= R) return;
+    const long a = row / P[3], bb = row - a * P[3];
+    const float4 v = *(device const float4*)(x + a * P[1] + bb * P[2] + lane * 4);
+    const float mean = simd_sum(v.x + v.y + v.z + v.w) * (1.0f / 128.0f);
+    const float4 d = v - mean;
+    const float rstd = rsqrt(simd_sum(dot(d, d)) * (1.0f / 128.0f) + eps);
+    const float4 y = d * rstd * *(device const float4*)(w + lane * 4) + *(device const float4*)(b + lane * 4);
+    const half4 h = half4(y);
+    *(device half4*)(hi + row * 128 + lane * 4) = h;
+    if (P[7]) *(device half4*)(lo + row * 128 + lane * 4) = half4(y - float4(h));
 }
 
 // Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off), 5 add residual Rz
@@ -150,7 +172,7 @@ kernel void gemm_swiglu_split(device half* Xh [[buffer(0)]], device half* Xl [[b
             if (n < F && m < M) {
                 const float a = c1[i];
                 const float y = (a / (1.0f + exp(-a))) * c2[i];
-                half h = half(y); long o = (long)m * F + n; Hh[o] = h; Hl[o] = half(y - float(h));
+                half h = half(y); long o = (long)m * F + n; Hh[o] = h; if (P[7]) Hl[o] = half(y - float(h));
             }
         }
     }
@@ -188,7 +210,7 @@ kernel void gate_in_cm(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
             const int m = x0 + idx[0], n = w0 + idx[1];
             if (n < F && m < M) {
                 const float y = cp[i] * (1.0f / (1.0f + exp(-cg[i]))) * mask[m];
-                half h = half(y); long o = (long)n * M + m; Gh[o] = h; Gl[o] = half(y - float(h));
+                half h = half(y); long o = (long)n * M + m; Gh[o] = h; if (P[7]) Gl[o] = half(y - float(h));
             }
         }
     }
@@ -231,9 +253,10 @@ template [[host_name("tri_contract_in")]] kernel void tri_contract<true, false>(
 // LayerNorm of a channel-major fp32 [128][R] into row-major split [R][128]; 32 rows per threadgroup of 128.
 kernel void ln_cm_split(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                         device const float* b [[buffer(2)]], device half* hi [[buffer(3)]],
-                        device half* lo [[buffer(4)]], constant long& R [[buffer(5)]], constant float& eps [[buffer(6)]],
+                        device half* lo [[buffer(4)]], constant long* P [[buffer(5)]], constant float& eps [[buffer(6)]],
                         uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[128][33];
+    const long R = P[0];
     const long r0 = (long)tg * 32;
     for (int e = 0; e < 32; ++e) {
         int idx = e * 128 + tid, c = idx >> 5, r = idx & 31;
@@ -255,7 +278,7 @@ kernel void ln_cm_split(device const float* x [[buffer(0)]], device const float*
         int idx = e * 128 + tid, rr = idx >> 7, c = idx & 127;
         if (r0 + rr < R) {
             float y = sh[c][rr] * w[c] + b[c];
-            half h = half(y); long o = (r0 + rr) * 128 + c; hi[o] = h; lo[o] = half(y - float(h));
+            half h = half(y); long o = (r0 + rr) * 128 + c; hi[o] = h; if (P[7]) lo[o] = half(y - float(h));
         }
     }
 }
@@ -386,8 +409,12 @@ def ln_split(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: fl
     R = A * Bn
     hi = torch.empty((R, D), device=x2.device, dtype=torch.float16)
     lo = torch.empty_like(hi)
-    _lib().ln_split(x2, weight, bias, hi, lo, [D, x2.stride(0), x2.stride(1), Bn], float(eps),
-                    threads=(R * 128, 1, 1), group_size=(128, 1, 1))
+    if D == 128 and x2.stride(0) % 4 == 0 and x2.stride(1) % 4 == 0 and x2.storage_offset() % 4 == 0:
+        _lib().ln_split128(x2, weight, bias, hi, lo, _p([D, x2.stride(0), x2.stride(1), Bn, A]), float(eps),
+                           threads=(((R + 7) // 8) * 256, 1, 1), group_size=(256, 1, 1))
+    else:
+        _lib().ln_split(x2, weight, bias, hi, lo, _p([D, x2.stride(0), x2.stride(1), Bn]), float(eps),
+                        threads=(R * 128, 1, 1), group_size=(128, 1, 1))
     return hi, lo
 
 
@@ -478,7 +505,7 @@ def triangle_mult(module, x, mask, outgoing: bool, residual: bool = False):  # n
     fn(gh, gl, c, _p([N, D]), threads=(t * 128, t, D), group_size=(128, 1, 1))
     hs_h = torch.empty((R, D), device=x.device, dtype=torch.float16)
     hs_l = torch.empty_like(hs_h)
-    lib.ln_cm_split(c, module.norm_out.weight, module.norm_out.bias, hs_h, hs_l, R, float(module.norm_out.eps),
+    lib.ln_cm_split(c, module.norm_out.weight, module.norm_out.bias, hs_h, hs_l, _p([R]), float(module.norm_out.eps),
                     threads=(((R + 31) // 32) * 128, 1, 1), group_size=(128, 1, 1))
     wout = _split_cat(module, ("p_out", "g_out"))
     y = torch.empty((R, D), device=x.device, dtype=torch.float32)
@@ -521,7 +548,9 @@ def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001
     tri_bias = y5[..., 4 * HD:].permute(0, 3, 1, 2).unsqueeze(1)
     mask_bias = module.inf * (mv[..., :, None, None, :] - 1)
     g = y5[..., 3 * HD:4 * HD].unflatten(-1, (H, Dh)).transpose(-2, -3)
-    hh, hl = mps_kernel.tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting)
+    hh, hl = mps_kernel.tri_attention_gated_split(
+        q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting, write_lo=_p([])[7] == 1
+    )
     hh, hl = hh.view(R, HD), hl.view(R, HD)
     res = None
     if residual:

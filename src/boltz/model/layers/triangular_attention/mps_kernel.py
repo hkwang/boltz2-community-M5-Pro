@@ -297,7 +297,7 @@ kernel void tri_attn(
                 const long off = (orow - out) + c * 8;
                 const half h0 = half(o0), h1 = half(o1);
                 *(device half2*)((device half*)out + off) = half2(h0, h1);
-                *(device half2*)(olo + off) = half2(half(o0 - float(h0)), half(o1 - float(h1)));
+                if (P[24]) *(device half2*)(olo + off) = half2(half(o0 - float(h0)), half(o1 - float(h1)));
             } else {
                 *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(o0), T(o1));
             }
@@ -424,7 +424,7 @@ def tri_attention_fused(q, k, v, mask_bias, tri_bias, cfg=None, out_layout="jh")
     return out
 
 
-def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False):
+def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False, write_lo=True):
     """fp32 sigmoid(g) * attention, returned as split fp16 (hi, lo), each a contiguous [B, I, J, H*D] buffer.
 
     q, k, v, g: fp32 [B, I, H, J, D] views (unit stride on D); biases as in tri_attention_fused.
@@ -441,7 +441,7 @@ def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=Fal
     lo = torch.empty_like(hi)
     hv = (hi.transpose(1, 2) if transpose_out else hi).transpose(-2, -3)
     s4 = lambda t: list(t.stride()[:4])
-    P = [J, H, Jp, I] + s4(q) + s4(k) + s4(v) + s4(hv) + s4(g)
+    P = [J, H, Jp, I] + s4(q) + s4(k) + s4(v) + s4(hv) + s4(g) + [int(write_lo)]
     nqb = (J + nsg * 8 - 1) // (nsg * 8)
     _lib().tri_attn_gsplit_f32(q, k, v, mb, tb, hi, P, g, lo,
                                threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
