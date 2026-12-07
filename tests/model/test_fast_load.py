@@ -156,3 +156,48 @@ def test_prestart_stale_record_is_discarded(tmp_path) -> None:  # noqa: ANN001
     torch.random.set_rng_state(_Net_state)
     _Net()
     assert torch.equal(fast_load.advance_cpu_rng(_Net_state, count.draws), torch.random.get_rng_state())
+
+
+class _Ckpt(__import__("pytorch_lightning").LightningModule):
+    def __init__(self, width: int = 24) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+        self.a = torch.nn.Linear(width, 40)
+        self.b = torch.nn.Sequential(torch.nn.LayerNorm(40), torch.nn.Linear(40, 7, bias=False))
+        self.register_buffer("scale", torch.arange(5.0))
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+@pytest.mark.parametrize("chunk", [256 << 20, 1 << 10])
+def test_checkpoint_to_device_matches_normal_load(tmp_path, chunk, monkeypatch):
+    import pytorch_lightning as pl
+
+    torch.manual_seed(0)
+    src = _Ckpt(width=24)
+    with torch.no_grad():
+        for p in src.parameters():
+            p.normal_()
+    path = tmp_path / "m.ckpt"
+    torch.save(
+        {"state_dict": src.state_dict(), "pytorch-lightning_version": pl.__version__,
+         "hyper_parameters": dict(src.hparams)},
+        path,
+    )
+    ref = _Ckpt.load_from_checkpoint(path, strict=True).to("mps")
+    orig = fast_load._state_dict_to_device
+    monkeypatch.setattr(
+        fast_load, "_state_dict_to_device", lambda p, sd, d: orig(p, sd, d, chunk_bytes=chunk)
+    )
+    with fast_load.checkpoint_to_device(_Ckpt, torch.device("mps")):
+        got = _Ckpt.load_from_checkpoint(path, strict=True)
+    assert "load_state_dict" not in _Ckpt.__dict__  # patch removed
+    ref_sd, got_sd = ref.state_dict(), got.state_dict()
+    assert ref_sd.keys() == got_sd.keys()
+    ptrs = set()
+    for k, v in got_sd.items():
+        assert v.device.type == "mps", k
+        assert torch.equal(v.cpu(), ref_sd[k].cpu()), k
+        ptrs.add(v.untyped_storage().data_ptr())
+        assert v.untyped_storage().nbytes() == v.numel() * v.element_size()  # own storage
+    assert len(ptrs) == len(got_sd)
+    assert all(isinstance(p, torch.nn.Parameter) for p in got.parameters())

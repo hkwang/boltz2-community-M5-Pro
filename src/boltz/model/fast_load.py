@@ -10,12 +10,21 @@ is bit-identical to the state a normal construction would leave.
 
 ``bulk_to_device`` moves a module's parameters and buffers in a few large
 copies instead of one host-to-device copy per tensor (5k tensors on MPS).
+
+``checkpoint_to_device`` makes Lightning's ``load_from_checkpoint`` unpickle
+only checkpoint metadata (``map_location="meta"`` records each storage's file
+offset), copy the state-dict byte span of the file to the device in one
+transfer, and assign device views as the module's weights (no CPU copy of
+the weights and no per-tensor host-to-device copies).
 """
 
 from __future__ import annotations
 
+import contextlib
+import mmap
 import os
 import threading
+import warnings
 from typing import Optional
 
 import torch
@@ -227,3 +236,105 @@ def bulk_to_device(module: torch.nn.Module, device: torch.device, chunk_bytes: i
         for name, b in m._buffers.items():
             if b is not None and id(b) in moved:
                 m._buffers[name] = moved[id(b)]
+
+
+def _state_dict_to_device(path: str, state_dict: dict, device: torch.device, chunk_bytes: int = 256 << 20) -> bool:
+    """Replace meta tensors of ``state_dict`` (loaded with map_location="meta") by device tensors.
+
+    Each tensor gets its own contiguous device storage (as a copying
+    ``load_state_dict`` + ``module.to`` would give); the bytes come straight
+    from the file in a few large host-to-device copies.
+    """
+    metas = [(k, v) for k, v in state_dict.items() if isinstance(v, torch.Tensor)]
+    if not metas or not all(v.is_meta and v.is_contiguous() for _, v in metas):
+        return False
+    size = os.path.getsize(path)
+    items = []
+    for k, v in metas:
+        st = v.untyped_storage()
+        off = st._checkpoint_offset + v.storage_offset() * v.element_size()
+        nbytes = v.numel() * v.element_size()
+        if st._checkpoint_offset % 64 or off + nbytes > size:
+            return False
+        items.append((off, nbytes, k, v))
+    items.sort(key=lambda x: x[0])
+    out = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        buf = memoryview(mm)
+        try:
+            i = 0
+            while i < len(items):
+                start = items[i][0]
+                group = [items[i]]
+                end = start + items[i][1]
+                i += 1
+                while i < len(items) and max(end, items[i][0] + items[i][1]) - start <= chunk_bytes:
+                    group.append(items[i])
+                    end = max(end, items[i][0] + items[i][1])
+                    i += 1
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")  # read-only buffer; only read
+                    staging = torch.frombuffer(buf[start:end], dtype=torch.uint8).to(device)
+                dst, src = [], []
+                for off, nbytes, k, v in group:
+                    d = torch.empty(v.shape, dtype=v.dtype, device=device)
+                    dst.append(d)
+                    src.append(staging[off - start : off - start + nbytes].view(v.dtype).view(v.shape))
+                    out[k] = d
+                torch._foreach_copy_(dst, src)
+            del staging, src
+            if device.type == "mps":
+                torch.mps.synchronize()  # copies must finish before the mapping closes
+                torch.mps.empty_cache()  # return the staging chunks
+            elif device.type == "cuda":
+                torch.cuda.synchronize(device)
+        finally:
+            buf.release()
+    state_dict.update(out)
+    return True
+
+
+@contextlib.contextmanager
+def checkpoint_to_device(model_cls: type, device: torch.device):  # noqa: ANN201
+    """Within: ``model_cls.load_from_checkpoint(<local file>)`` puts the state dict on ``device``.
+
+    Values are the checkpoint's bytes, unchanged. Checkpoint tensors outside
+    the state dict stay on the meta device. Falls back to the normal load
+    when the file is not local or its layout is unexpected.
+    """
+    import pytorch_lightning.core.saving as saving
+
+    orig_load = saving.pl_load
+    had_lsd = "load_state_dict" in model_cls.__dict__
+    orig_lsd = model_cls.load_state_dict
+    direct = []
+
+    def pl_load(path, map_location=None, weights_only=None):  # noqa: ANN001, ANN202
+        if isinstance(path, (str, os.PathLike)) and not str(path).startswith("http") and os.path.isfile(path):
+            ck = torch.load(path, map_location="meta", weights_only=weights_only)
+            if isinstance(ck, dict) and isinstance(ck.get("state_dict"), dict):
+                if _state_dict_to_device(os.fspath(path), ck["state_dict"], device):
+                    direct.append(True)
+                    return ck
+        return orig_load(path, map_location=map_location, weights_only=weights_only)
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):  # noqa: ANN001, ANN202, FBT002
+        if direct:
+            own = self.state_dict(keep_vars=True)
+            for k, v in state_dict.items():
+                cur = own.get(k)
+                if isinstance(v, torch.Tensor) and cur is not None and cur.dtype != v.dtype:
+                    state_dict[k] = v.to(cur.dtype)  # what a copying load would store
+            assign = True
+        return orig_lsd(self, state_dict, strict=strict, assign=assign)
+
+    saving.pl_load = pl_load
+    model_cls.load_state_dict = load_state_dict
+    try:
+        yield
+    finally:
+        saving.pl_load = orig_load
+        if had_lsd:
+            model_cls.load_state_dict = orig_lsd
+        else:
+            del model_cls.load_state_dict

@@ -1212,7 +1212,7 @@ def _init_draws_key(checkpoint: Path) -> str:
     return f"{Path(checkpoint).resolve()}|{st.st_size}|{st.st_mtime_ns}|{__version__}|{torch.__version__}"
 
 
-def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **kwargs):  # noqa: ANN001, ANN202, FBT001, FBT002
+def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, direct_device=None, **kwargs):  # noqa: ANN001, ANN202, FBT001, FBT002
     """``model_cls.load_from_checkpoint`` with a strict load, optionally cached.
 
     Building the model draws from the CPU RNGs (default layer initialization),
@@ -1225,12 +1225,18 @@ def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **k
     skipped during construction and replayed on a background thread; the
     caller must call ``fast_load.finish_pending()`` before the global CPU RNG
     is used again (the MPS strategy does so in ``model_to_device``).
+
+    With ``direct_device``, the weights are copied from the checkpoint file to
+    that device in one transfer (``fast_load.checkpoint_to_device``).
     """
     from boltz.model import fast_load
     from boltz.model.layers.initialize import skip_trunc_normal_init
 
     def load():  # noqa: ANN202
         with skip_trunc_normal_init():  # strict load overwrites every weight
+            if direct_device is not None:
+                with fast_load.checkpoint_to_device(model_cls, direct_device):
+                    return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
             return model_cls.load_from_checkpoint(checkpoint, strict=True, **kwargs)
 
     if _MODEL_CACHE is None:
@@ -1277,6 +1283,17 @@ def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **k
 
 
 @functools.cache
+def _direct_load_device(accelerator: str):  # noqa: ANN202
+    """MPS: load checkpoint weights straight to the device (BOLTZ_MPS_DIRECT_LOAD=0 disables)."""
+    if accelerator != "mps":
+        return None
+    if os.environ.get("BOLTZ_MPS_DIRECT_LOAD", "1").strip().lower() in ("0", "off", "false"):
+        return None
+    import torch
+
+    return torch.device("mps")
+
+
 def _warm_boltz2_data() -> None:
     """Import the Boltz-2 data module and compile numba's typed dict (background thread)."""
     try:
@@ -2072,6 +2089,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             predict_args=predict_args,
             map_location=map_location,
             defer_init_draws=accelerator == "mps",
+            direct_device=_direct_load_device(accelerator),
             diffusion_process_args=asdict(diffusion_params),
             ema=False,
             use_kernels=not no_kernels,
@@ -2191,6 +2209,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             predict_args=predict_affinity_args,
             map_location=map_location,
             defer_init_draws=accelerator == "mps",
+            direct_device=_direct_load_device(accelerator),
             diffusion_process_args=asdict(diffusion_params),
             ema=False,
             pairformer_args=asdict(pairformer_args),
