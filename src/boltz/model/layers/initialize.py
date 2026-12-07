@@ -99,22 +99,39 @@ def glorot_uniform_init_(weights):
     torch.nn.init.xavier_uniform_(weights, gain=1)
 
 
+def _overwritten(t) -> bool:
+    """Constant fills of parameters are skipped under ``skip_trunc_normal_init``.
+
+    They draw no random numbers, and the strict load overwrites every
+    parameter; filling ~2 GB of fresh weights costs ~0.15 s in page faults.
+    """
+    return _skip_trunc_normal_init.get() and isinstance(t, torch.nn.Parameter)
+
+
 def final_init_(weights):
+    if _overwritten(weights):
+        return
     with torch.no_grad():
         weights.fill_(0.0)
 
 
 def gating_init_(weights):
+    if _overwritten(weights):
+        return
     with torch.no_grad():
         weights.fill_(0.0)
 
 
 def bias_init_zero_(bias):
+    if _overwritten(bias):
+        return
     with torch.no_grad():
         bias.fill_(0.0)
 
 
 def bias_init_one_(bias):
+    if _overwritten(bias):
+        return
     with torch.no_grad():
         bias.fill_(1.0)
 
@@ -124,6 +141,8 @@ def normal_init_(weights):
 
 
 def ipa_point_weights_init_(weights):
+    if _overwritten(weights):
+        return
     with torch.no_grad():
         softplus_inverse_1 = 0.541324854612918
         weights.fill_(softplus_inverse_1)
