@@ -234,9 +234,17 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
     a = a.float().contiguous().clone()
     s = s.float()
     sn = F.layer_norm(s, (D,), eps=s_eps)
-    mod = F_linear(sn.to(mm), w_sn, b_sn).float().view(B, N, L, 4, D)
-    gates = torch.sigmoid(F_linear(s.to(mm), w_sr, b_sr).float()).view(B, N, L, 2, D)
-    scales = torch.sigmoid(mod[:, :, :, 0::2]).contiguous()  # [B, N, L, 2, D]
+    # fp16 without tensor-op GEMMs: the row-wise kernels read the fp16 conditioning
+    # directly and apply the sigmoids themselves (bitwise equal to the fp32 chain below).
+    raw = mm == torch.float16 and not gemm
+    if raw:
+        mod = F_linear(sn.to(mm), w_sn, b_sn).view(B, N, L, 4, D)
+        gates = F_linear(s.to(mm), w_sr, b_sr).view(B, N, L, 2, D)
+        scales = mod[:, :, :, 0::2]  # pre-sigmoid
+    else:
+        mod = F_linear(sn.to(mm), w_sn, b_sn).float().view(B, N, L, 4, D)
+        gates = torch.sigmoid(F_linear(s.to(mm), w_sr, b_sr).float()).view(B, N, L, 2, D)
+        scales = torch.sigmoid(mod[:, :, :, 0::2]).contiguous()  # [B, N, L, 2, D]
     x = ln_mod(a, mod[:, :, 0, 1], scales[:, :, 0, 0], a_eps, mm)
     for i in range(L):
         if gemm:
@@ -257,7 +265,8 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
         if i + 1 < L:
             x = resid_ln_mod(a, gates[:, :, i, 1], y, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps)
         else:
-            a = torch.addcmul(a, gates[:, :, i, 1], y.float())
+            gate = torch.sigmoid(gates[:, :, i, 1].float()) if raw else gates[:, :, i, 1]
+            a = torch.addcmul(a, gate, y.float())
     return a
 
 
