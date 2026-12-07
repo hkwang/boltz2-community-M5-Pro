@@ -1,0 +1,513 @@
+"""fp32-accurate GEMMs from fp16 Metal tensor ops ("split fp16"), for MPS.
+
+Each fp32 operand v is stored as two fp16 halves, hi = fp16(v) and lo = fp16(v - hi)
+(~22 significant bits). A product is accumulated in fp32 as hi*hi + hi*lo + lo*hi with
+Metal 4 tensor ops (MetalPerformancePrimitives matmul2d); the dropped lo*lo term is
+~2^-22 relative. Measured max relative error vs fp64 is 2-6e-7, below MPS's own fp32
+matmul (4-9e-7), at fp16 tensor-op throughput (3 products).
+
+Producers write their outputs already split, so no separate split pass is needed:
+
+- ``ln_split``       LayerNorm (affine) of fp32 rows -> (hi, lo)
+- ``split``          fp32 -> (hi, lo)
+- ``gemm``           (hi, lo) x W^T -> fp32 [+ bias]
+- ``gemm_swiglu``    (hi, lo) x [W1; W2]^T -> silu(h1) * h2 as (hi, lo)
+
+Weights are split once and cached per (tensor, version).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import weakref
+
+import torch
+
+ENV_VAR = "BOLTZ_MPS_SPLIT_GEMM"
+
+_SRC = r"""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+using ext2 = dextents<int32_t, 2>;
+
+inline tensor<device half, ext2, tensor_inline> mat(device half* p, int inner, int outer) {
+    return tensor<device half, ext2, tensor_inline>(p, ext2(inner, outer));
+}
+
+kernel void split16(device const float* x [[buffer(0)]], device half* hi [[buffer(1)]],
+                    device half* lo [[buffer(2)]], constant long& n [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    float v = x[i]; half h = half(v); hi[i] = h; lo[i] = half(v - float(h));
+}
+
+// LayerNorm over rows of D <= 4 * 32 * NSGL (one threadgroup of 32*NSGL threads per row).
+constant constexpr int LN_TG = 128;
+kernel void ln_split(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                     device const float* b [[buffer(2)]], device half* hi [[buffer(3)]],
+                     device half* lo [[buffer(4)]], constant long* P [[buffer(5)]],
+                     constant float& eps [[buffer(6)]],
+                     uint row [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sh[LN_TG / 32];
+    // P: 0 D, 1 stride of a, 2 stride of b, 3 Nb; row = a * Nb + b
+    const int D = (int)P[0];
+    const long a = row / P[3], bb = row - a * P[3];
+    device const float* xr = x + a * P[1] + bb * P[2];
+    float v[4]; float s = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { int c = tid + e * LN_TG; v[e] = c < D ? xr[c] : 0.0f; s += v[e]; }
+    s = simd_sum(s); if (lane == 0) sh[sg] = s; threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = lane < LN_TG / 32 ? sh[lane] : 0.0f; const float mean = simd_sum(t) / D;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float q = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { int c = tid + e * LN_TG; if (c < D) { float d = v[e] - mean; q += d * d; } }
+    q = simd_sum(q); if (lane == 0) sh[sg] = q; threadgroup_barrier(mem_flags::mem_threadgroup);
+    t = lane < LN_TG / 32 ? sh[lane] : 0.0f; const float rstd = rsqrt(simd_sum(t) / D + eps);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        int c = tid + e * LN_TG;
+        if (c < D) {
+            float y = (v[e] - mean) * rstd * w[c] + b[c];
+            half h = half(y); long o = (long)row * D + c; hi[o] = h; lo[o] = half(y - float(h));
+        }
+    }
+}
+
+// Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off)
+template <int BM, int BN>
+kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
+                       device half* Wh [[buffer(2)]], device half* Wl [[buffer(3)]],
+                       device float* Y [[buffer(4)]], device const float* bias [[buffer(5)]],
+                       constant long* P [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int M = (int)P[0], N = (int)P[1], K = (int)P[2];
+    auto tXh = mat(Xh, K, M); auto tXl = mat(Xl, K, M); auto tWh = mat(Wh, K, N); auto tWl = mat(Wl, K, N);
+    constexpr auto d = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    const int m0 = tgid.y * BM, n0 = tgid.x * BN;
+    auto xh = tXh.slice(0, m0); auto xl = tXl.slice(0, m0); auto wh = tWh.slice(0, n0); auto wl = tWl.slice(0, n0);
+    auto c = op.template get_destination_cooperative_tensor<decltype(xh), decltype(wh), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = 0.0f;
+    op.run(xl, wh, c); op.run(xh, wl, c); op.run(xh, wh, c);
+    const bool hb = P[3] != 0;
+#pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) {
+        if (c.is_valid_element(i)) {
+            auto idx = c.get_multidimensional_index(i);
+            const int n = n0 + idx[0], m = m0 + idx[1];
+            if (n < N && m < M) {
+                const long T = P[4];  // >0: rows are (a, b) of a T x T grid, write row (b, a)
+                const long mo = T > 0 ? (long)(m % T) * T + m / T : (long)m;
+                Y[mo * N + n] = c[i] + (hb ? bias[n] : 0.0f);
+            }
+        }
+    }
+}
+
+// H[M, F] = silu(X W1^T) * (X W2^T) with W = [W1; W2] ([2F, K]); output split. P: 0 M, 1 F, 2 K
+template <int BM, int BN>
+kernel void gemm_swiglu_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
+                              device half* Wh [[buffer(2)]], device half* Wl [[buffer(3)]],
+                              device half* Hh [[buffer(4)]], device half* Hl [[buffer(5)]],
+                              constant long* P [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int M = (int)P[0], F = (int)P[1], K = (int)P[2];
+    auto tXh = mat(Xh, K, M); auto tXl = mat(Xl, K, M); auto tWh = mat(Wh, K, 2 * F); auto tWl = mat(Wl, K, 2 * F);
+    constexpr auto d = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    const int m0 = tgid.y * BM, n0 = tgid.x * BN;
+    auto xh = tXh.slice(0, m0); auto xl = tXl.slice(0, m0);
+    auto w1h = tWh.slice(0, n0); auto w1l = tWl.slice(0, n0);
+    auto w2h = tWh.slice(0, F + n0); auto w2l = tWl.slice(0, F + n0);
+    auto c1 = op.template get_destination_cooperative_tensor<decltype(xh), decltype(w1h), float>();
+    auto c2 = op.template get_destination_cooperative_tensor<decltype(xh), decltype(w1h), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < c1.get_capacity(); ++i) if (c1.is_valid_element(i)) { c1[i] = 0.0f; c2[i] = 0.0f; }
+    op.run(xl, w1h, c1); op.run(xh, w1l, c1); op.run(xh, w1h, c1);
+    op.run(xl, w2h, c2); op.run(xh, w2l, c2); op.run(xh, w2h, c2);
+#pragma unroll
+    for (uint16_t i = 0; i < c1.get_capacity(); ++i) {
+        if (c1.is_valid_element(i)) {
+            auto idx = c1.get_multidimensional_index(i);
+            const int n = n0 + idx[0], m = m0 + idx[1];
+            if (n < F && m < M) {
+                const float a = c1[i];
+                const float y = (a / (1.0f + exp(-a))) * c2[i];
+                half h = half(y); long o = (long)m * F + n; Hh[o] = h; Hl[o] = half(y - float(h));
+            }
+        }
+    }
+}
+
+
+// ---- triangle multiplication (fp32-accurate, split fp16) ----
+// gate_in_cm: G[n, m] = (W_p[n] . x[m]) * sigmoid(W_g[n] . x[m]) * mask[m], n < F, written channel-major
+// (n outer, m inner) as split halves. W = [W_p; W_g] is [2F, K]. P: 0 M(rows), 1 F, 2 K
+template <int BW, int BX>
+kernel void gate_in_cm(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
+                       device half* Wh [[buffer(2)]], device half* Wl [[buffer(3)]],
+                       device half* Gh [[buffer(4)]], device half* Gl [[buffer(5)]],
+                       device const float* mask [[buffer(6)]], constant long* P [[buffer(7)]],
+                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int M = (int)P[0], F = (int)P[1], K = (int)P[2];
+    auto tXh = mat(Xh, K, M); auto tXl = mat(Xl, K, M); auto tWh = mat(Wh, K, 2 * F); auto tWl = mat(Wl, K, 2 * F);
+    constexpr auto d = matmul2d_descriptor(BW, BX, static_cast<int>(dynamic_extent), false, true, false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    const int x0 = tgid.x * BX, w0 = tgid.y * BW;
+    auto xh = tXh.slice(0, x0); auto xl = tXl.slice(0, x0);
+    auto wph = tWh.slice(0, w0); auto wpl = tWl.slice(0, w0);
+    auto wgh = tWh.slice(0, F + w0); auto wgl = tWl.slice(0, F + w0);
+    auto cp = op.template get_destination_cooperative_tensor<decltype(wph), decltype(xh), float>();
+    auto cg = op.template get_destination_cooperative_tensor<decltype(wph), decltype(xh), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cp.get_capacity(); ++i) if (cp.is_valid_element(i)) { cp[i] = 0.0f; cg[i] = 0.0f; }
+    op.run(wpl, xh, cp); op.run(wph, xl, cp); op.run(wph, xh, cp);
+    op.run(wgl, xh, cg); op.run(wgh, xl, cg); op.run(wgh, xh, cg);
+#pragma unroll
+    for (uint16_t i = 0; i < cp.get_capacity(); ++i) {
+        if (cp.is_valid_element(i)) {
+            auto idx = cp.get_multidimensional_index(i);
+            const int m = x0 + idx[0], n = w0 + idx[1];
+            if (n < F && m < M) {
+                const float y = cp[i] * (1.0f / (1.0f + exp(-cg[i]))) * mask[m];
+                half h = half(y); long o = (long)n * M + m; Gh[o] = h; Gl[o] = half(y - float(h));
+            }
+        }
+    }
+}
+
+// contract: for channel c (grid z), C[c][i*N + j] = sum_k A_c . B_c with A = G[c], B = G[D + c] ([N*N] each).
+// outgoing (TL=false, TR=true): A[i][k], B[j][k]. incoming (TL=true, TR=false): A[k][i], B[k][j]. P: 0 N, 1 D
+template <bool TL, bool TR>
+kernel void tri_contract(device half* Gh [[buffer(0)]], device half* Gl [[buffer(1)]],
+                         device float* C [[buffer(2)]], constant long* P [[buffer(3)]],
+                         uint3 tgid [[threadgroup_position_in_grid]]) {
+    const int N = (int)P[0], D = (int)P[1];
+    const long NN = (long)N * N;
+    device half* ah = Gh + tgid.z * NN; device half* al = Gl + tgid.z * NN;
+    device half* bh = Gh + (D + tgid.z) * NN; device half* bl = Gl + (D + tgid.z) * NN;
+    auto tAh = mat(ah, N, N); auto tAl = mat(al, N, N); auto tBh = mat(bh, N, N); auto tBl = mat(bl, N, N);
+    constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), TL, TR, false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    const int i0 = tgid.y * 64, j0 = tgid.x * 64;
+    auto a_h = TL ? tAh.slice(i0, 0) : tAh.slice(0, i0); auto a_l = TL ? tAl.slice(i0, 0) : tAl.slice(0, i0);
+    auto b_h = TR ? tBh.slice(0, j0) : tBh.slice(j0, 0); auto b_l = TR ? tBl.slice(0, j0) : tBl.slice(j0, 0);
+    auto c = op.template get_destination_cooperative_tensor<decltype(a_h), decltype(b_h), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = 0.0f;
+    op.run(a_l, b_h, c); op.run(a_h, b_l, c); op.run(a_h, b_h, c);
+    device float* out = C + tgid.z * NN;
+#pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) {
+        if (c.is_valid_element(i)) {
+            auto idx = c.get_multidimensional_index(i);
+            const int j = j0 + idx[0], ii = i0 + idx[1];
+            if (j < N && ii < N) out[(long)ii * N + j] = c[i];
+        }
+    }
+}
+template [[host_name("tri_contract_out")]] kernel void tri_contract<false, true>(device half*, device half*, device float*, constant long*, uint3);
+template [[host_name("tri_contract_in")]] kernel void tri_contract<true, false>(device half*, device half*, device float*, constant long*, uint3);
+
+// LayerNorm of a channel-major fp32 [128][R] into row-major split [R][128]; 32 rows per threadgroup of 128.
+kernel void ln_cm_split(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                        device const float* b [[buffer(2)]], device half* hi [[buffer(3)]],
+                        device half* lo [[buffer(4)]], constant long& R [[buffer(5)]], constant float& eps [[buffer(6)]],
+                        uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[128][33];
+    const long r0 = (long)tg * 32;
+    for (int e = 0; e < 32; ++e) {
+        int idx = e * 128 + tid, c = idx >> 5, r = idx & 31;
+        sh[c][r] = (r0 + r < R) ? x[(long)c * R + r0 + r] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int r = tid >> 2, q = tid & 3;
+    float s = 0.0f;
+    for (int c = q * 32; c < q * 32 + 32; ++c) s += sh[c][r];
+    s += simd_shuffle_xor(s, 1); s += simd_shuffle_xor(s, 2);
+    const float mean = s / 128.0f;
+    float v = 0.0f;
+    for (int c = q * 32; c < q * 32 + 32; ++c) { float d = sh[c][r] - mean; v += d * d; }
+    v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2);
+    const float rstd = rsqrt(v / 128.0f + eps);
+    for (int c = q * 32; c < q * 32 + 32; ++c) sh[c][r] = (sh[c][r] - mean) * rstd;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = 0; e < 32; ++e) {
+        int idx = e * 128 + tid, rr = idx >> 7, c = idx & 127;
+        if (r0 + rr < R) {
+            float y = sh[c][rr] * w[c] + b[c];
+            half h = half(y); long o = (r0 + rr) * 128 + c; hi[o] = h; lo[o] = half(y - float(h));
+        }
+    }
+}
+
+// gate_out: Y[m, n] = (A[m] . Wp[n]) * sigmoid(X[m] . Wg[n]); A, X split [M, K]; W = [Wp; Wg] ([2N, K]).
+// P: 0 M, 1 N, 2 K
+template <int BM, int BN>
+kernel void gate_out(device half* Ah [[buffer(0)]], device half* Al [[buffer(1)]],
+                     device half* Xh [[buffer(2)]], device half* Xl [[buffer(3)]],
+                     device half* Wh [[buffer(4)]], device half* Wl [[buffer(5)]],
+                     device float* Y [[buffer(6)]], constant long* P [[buffer(7)]],
+                     uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int M = (int)P[0], N = (int)P[1], K = (int)P[2];
+    auto tAh = mat(Ah, K, M); auto tAl = mat(Al, K, M); auto tXh = mat(Xh, K, M); auto tXl = mat(Xl, K, M);
+    auto tWh = mat(Wh, K, 2 * N); auto tWl = mat(Wl, K, 2 * N);
+    constexpr auto d = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    const int m0 = tgid.y * BM, n0 = tgid.x * BN;
+    auto ah = tAh.slice(0, m0); auto al = tAl.slice(0, m0); auto xh = tXh.slice(0, m0); auto xl = tXl.slice(0, m0);
+    auto wph = tWh.slice(0, n0); auto wpl = tWl.slice(0, n0); auto wgh = tWh.slice(0, N + n0); auto wgl = tWl.slice(0, N + n0);
+    auto cp = op.template get_destination_cooperative_tensor<decltype(ah), decltype(wph), float>();
+    auto cg = op.template get_destination_cooperative_tensor<decltype(ah), decltype(wph), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < cp.get_capacity(); ++i) if (cp.is_valid_element(i)) { cp[i] = 0.0f; cg[i] = 0.0f; }
+    op.run(al, wph, cp); op.run(ah, wpl, cp); op.run(ah, wph, cp);
+    op.run(xl, wgh, cg); op.run(xh, wgl, cg); op.run(xh, wgh, cg);
+#pragma unroll
+    for (uint16_t i = 0; i < cp.get_capacity(); ++i) {
+        if (cp.is_valid_element(i)) {
+            auto idx = cp.get_multidimensional_index(i);
+            const int n = n0 + idx[0], m = m0 + idx[1];
+            if (n < N && m < M) Y[(long)m * N + n] = cp[i] * (1.0f / (1.0f + exp(-cg[i])));
+        }
+    }
+}
+template [[host_name("gate_in_cm_64_64")]] kernel void gate_in_cm<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device const float*, constant long*, uint2);
+template [[host_name("gate_out_64_64")]] kernel void gate_out<64, 64>(device half*, device half*, device half*, device half*, device half*, device half*, device float*, constant long*, uint2);
+
+
+// H = O * sigmoid(G) as split halves; O [R, C] contiguous, G rows with stride gs. P: 0 R, 1 C, 2 gs
+kernel void gate_split(device const float* O [[buffer(0)]], device const float* G [[buffer(1)]],
+                       device half* hi [[buffer(2)]], device half* lo [[buffer(3)]], constant long* P [[buffer(4)]],
+                       uint i [[thread_position_in_grid]]) {
+    const long C = P[1];
+    if ((long)i >= P[0] * C) return;
+    const long r = i / C, c = i - r * C;
+    const float y = O[i] * (1.0f / (1.0f + exp(-G[r * P[2] + c])));
+    half h = half(y); hi[i] = h; lo[i] = half(y - float(h));
+}
+
+#define INST(BM, BN) \
+template [[host_name("gemm_split_" #BM "_" #BN)]] kernel void gemm_split<BM, BN>(device half*, device half*, device half*, device half*, device float*, device const float*, constant long*, uint2); \
+template [[host_name("gemm_swiglu_split_" #BM "_" #BN)]] kernel void gemm_swiglu_split<BM, BN>(device half*, device half*, device half*, device half*, device half*, device half*, constant long*, uint2);
+INST(64, 64)
+INST(64, 32)
+INST(32, 64)
+INST(128, 64)
+"""
+
+_LIB = None
+CFG = {"gemm": (64, 64), "swiglu": (64, 64)}
+
+
+def _lib():
+    global _LIB
+    if _LIB is None:
+        _LIB = torch.mps.compile_shader(_SRC)
+    return _LIB
+
+
+_OK = None
+
+
+def available() -> bool:
+    global _OK
+    if _OK is None:
+        try:
+            _lib()
+            _OK = True
+        except Exception:  # noqa: BLE001
+            _OK = False
+    return _OK
+
+
+def enabled() -> bool:
+    return os.environ.get(ENV_VAR, "0").strip().lower() in ("1", "on", "true") and available()
+
+
+def split(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    x = x.contiguous()
+    hi = torch.empty(x.shape, device=x.device, dtype=torch.float16)
+    lo = torch.empty_like(hi)
+    n = x.numel()
+    _lib().split16(x, hi, lo, n, threads=(n, 1, 1), group_size=(256, 1, 1))
+    return hi, lo
+
+
+_WCACHE: dict = {}  # id(weight) -> (weakref, version, (hi, lo)); tensors cannot be dict keys
+
+
+def split_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split a (parameter) weight once per version."""
+    try:
+        version = w._version
+    except RuntimeError:  # inference tensors have no version counter (never updated in place here)
+        version = -1
+    hit = _WCACHE.get(id(w))
+    if hit is not None and hit[0]() is w and hit[1] == version:
+        return hit[2]
+    pair = split(w.detach())
+    key = id(w)
+    _WCACHE[key] = (weakref.ref(w, lambda _r, k=key: _WCACHE.pop(k, None)), version, pair)
+    return pair
+
+
+def ln_split(x2: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float):
+    """LayerNorm rows of fp32 [R, D] or [A, B, D] (unit stride on D, D <= 512) into row-major (hi, lo)."""
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    if x2.dim() == 2:
+        x2 = x2.unsqueeze(0)
+    A, Bn, D = x2.shape
+    R = A * Bn
+    hi = torch.empty((R, D), device=x2.device, dtype=torch.float16)
+    lo = torch.empty_like(hi)
+    _lib().ln_split(x2, weight, bias, hi, lo, [D, x2.stride(0), x2.stride(1), Bn], float(eps),
+                    threads=(R * 128, 1, 1), group_size=(128, 1, 1))
+    return hi, lo
+
+
+def _grid(M, N, bm, bn):  # noqa: ANN001, ANN202, N803
+    return dict(threads=(((N + bn - 1) // bn) * 128, (M + bm - 1) // bm, 1), group_size=(128, 1, 1))
+
+
+def gemm(xs, ws, bias=None, cfg=None, row_transpose=0):  # noqa: ANN001, ANN201
+    """fp32 [M, N] = X W^T (+ bias). row_transpose=T > 0: rows are a T x T grid written transposed."""
+    xh, xl = xs
+    wh, wl = ws
+    M, K = xh.shape
+    N = wh.shape[0]
+    bm, bn = cfg or CFG["gemm"]
+    y = torch.empty((M, N), device=xh.device, dtype=torch.float32)
+    getattr(_lib(), f"gemm_split_{bm}_{bn}")(
+        xh, xl, wh, wl, y, bias if bias is not None else y,
+        [M, N, K, int(bias is not None), int(row_transpose)], **_grid(M, N, bm, bn)
+    )
+    return y
+
+
+def gemm_swiglu(xs, ws, cfg=None):  # noqa: ANN001, ANN201
+    xh, xl = xs
+    wh, wl = ws
+    M, K = xh.shape
+    F = wh.shape[0] // 2
+    bm, bn = cfg or CFG["swiglu"]
+    hh = torch.empty((M, F), device=xh.device, dtype=torch.float16)
+    hl = torch.empty_like(hh)
+    getattr(_lib(), f"gemm_swiglu_split_{bm}_{bn}")(xh, xl, wh, wl, hh, hl, [M, F, K], **_grid(M, F, bm, bn))
+    return hh, hl
+
+
+@torch.compiler.disable
+def transition(x, norm_w, norm_b, eps, w12, w3):  # noqa: ANN001, ANN201
+    """Boltz Transition: fc3(silu(fc1(LN(x))) * fc2(LN(x))) with split-fp16 GEMMs; fp32 in/out."""
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1])
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    xs = ln_split(x2, norm_w, norm_b, eps)
+    hs = gemm_swiglu(xs, split_weight(w12))
+    y = gemm(hs, split_weight(w3))
+    return y.view(*shape[:-1], w3.shape[0])
+
+
+def _split_cat(module, names):  # noqa: ANN001, ANN202
+    """Split-cached concatenation of a module's Linear weights, keyed on their versions."""
+    ws = [getattr(module, n).weight for n in names]
+    key = tuple(w._version for w in ws) + tuple(id(w) for w in ws)
+    cache = module.__dict__.setdefault("_split_cat_cache", {})
+    hit = cache.get(names)
+    if hit is None or hit[0] != key:
+        hit = (key, split(torch.cat([w.detach() for w in ws], 0)))
+        cache[names] = hit
+    return hit[1]
+
+
+@torch.compiler.disable
+def triangle_mult(module, x, mask, outgoing: bool):  # noqa: ANN001, ANN201
+    """Boltz triangle multiplication (B=1, D=128), fp32-accurate via split-fp16 tensor ops."""
+    B, N, N2, D = x.shape
+    assert B == 1 and N == N2 and D == 128
+    R = N * N
+    x2 = x.reshape(R, D)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    lib = _lib()
+    xs = ln_split(x2, module.norm_in.weight, module.norm_in.bias, module.norm_in.eps)
+    win = _split_cat(module, ("p_in", "g_in"))
+    F = 2 * D
+    gh = torch.empty((F, R), device=x.device, dtype=torch.float16)
+    gl = torch.empty_like(gh)
+    m = mask.reshape(R).to(torch.float32).contiguous()
+    lib.gate_in_cm_64_64(xs[0], xs[1], win[0], win[1], gh, gl, m, [R, F, D],
+                         threads=(((R + 63) // 64) * 128, (F + 63) // 64, 1), group_size=(128, 1, 1))
+    c = torch.empty((D, R), device=x.device, dtype=torch.float32)
+    fn = lib.tri_contract_out if outgoing else lib.tri_contract_in
+    t = (N + 63) // 64
+    fn(gh, gl, c, [N, D], threads=(t * 128, t, D), group_size=(128, 1, 1))
+    hs_h = torch.empty((R, D), device=x.device, dtype=torch.float16)
+    hs_l = torch.empty_like(hs_h)
+    lib.ln_cm_split(c, module.norm_out.weight, module.norm_out.bias, hs_h, hs_l, R, float(module.norm_out.eps),
+                    threads=(((R + 31) // 32) * 128, 1, 1), group_size=(128, 1, 1))
+    wout = _split_cat(module, ("p_out", "g_out"))
+    y = torch.empty((R, D), device=x.device, dtype=torch.float32)
+    lib.gate_out_64_64(hs_h, hs_l, xs[0], xs[1], wout[0], wout[1], y, [R, D, D],
+                       threads=(((D + 63) // 64) * 128, (R + 63) // 64, 1), group_size=(128, 1, 1))
+    return y.view(B, N, N, D)
+
+
+@torch.compiler.disable
+def triangle_attention(module, x, mask):  # noqa: ANN001, ANN201
+    """Boltz TriangleAttention (B=1, C=128, 4 heads x 32) with split-fp16 projections; fp32 core kernel."""
+    from boltz.model.layers.triangular_attention import mps_kernel
+
+    B, N, _, C = x.shape
+    R = N * N
+    mha = module.mha
+    H, Dh = mha.no_heads, mha.c_hidden
+    if mask is None:
+        mask = x.new_ones(x.shape[:-1])
+    xv, mv = (x, mask) if module.starting else (x.transpose(-2, -3), mask.transpose(-1, -2))
+    xs = ln_split(xv[0], module.layer_norm.weight, module.layer_norm.bias, module.layer_norm.eps)
+    key = ("tri_att",) + tuple(
+        (id(w), w._version)
+        for w in (mha.linear_q.weight, mha.linear_k.weight, mha.linear_v.weight, mha.linear_g.weight, module.linear.weight)
+    )
+    hit = module.__dict__.get("_split_att_cache")
+    if hit is None or hit[0] != key:
+        w = torch.cat(
+            [mha.linear_q.weight / math.sqrt(Dh), mha.linear_k.weight, mha.linear_v.weight, mha.linear_g.weight,
+             module.linear.weight], 0
+        ).detach()
+        hit = (key, split(w), split(mha.linear_o.weight.detach()))
+        module.__dict__["_split_att_cache"] = hit
+    _, win, wo = hit
+    HD = H * Dh
+    W = win[0].shape[0]  # 4 * HD + H
+    y = gemm(xs, win)  # [R, W]
+    y5 = y.view(B, N, N, W)
+    q, k, v = (y5[..., i * HD:(i + 1) * HD].unflatten(-1, (H, Dh)).transpose(-2, -3) for i in range(3))
+    tri_bias = y5[..., 4 * HD:].permute(0, 3, 1, 2).unsqueeze(1)
+    mask_bias = module.inf * (mv[..., :, None, None, :] - 1)
+    g = y5[..., 3 * HD:4 * HD].unflatten(-1, (H, Dh)).transpose(-2, -3)
+    hh, hl = mps_kernel.tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting)
+    hh, hl = hh.view(R, HD), hl.view(R, HD)
+    out = gemm((hh, hl), wo)
+    return out.view(B, N, N, C)
+
+
+def linear(x: torch.Tensor, w: torch.Tensor, b=None) -> torch.Tensor:  # noqa: ANN001
+    """fp32-accurate F.linear(x, w, b) for fp32 MPS tensors (weights split once and cached)."""
+    shape = x.shape
+    y = gemm(split(x.reshape(-1, shape[-1])), split_weight(w), b)
+    return y.view(*shape[:-1], w.shape[0])

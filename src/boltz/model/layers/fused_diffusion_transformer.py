@@ -225,18 +225,24 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
     B, N, D = a.shape
     tb, mb = bm
     gemm = mps_gemm.supported(mm) and _gemm_ok()
+    F_linear = F.linear
+    if mm == torch.float32:
+        from boltz.model.layers import mps_split_gemm
+
+        if mps_split_gemm.enabled():
+            F_linear = mps_split_gemm.linear  # fp32-accurate split-fp16 tensor-op GEMMs
     a = a.float().contiguous().clone()
     s = s.float()
     sn = F.layer_norm(s, (D,), eps=s_eps)
-    mod = F.linear(sn.to(mm), w_sn, b_sn).float().view(B, N, L, 4, D)
-    gates = torch.sigmoid(F.linear(s.to(mm), w_sr, b_sr).float()).view(B, N, L, 2, D)
+    mod = F_linear(sn.to(mm), w_sn, b_sn).float().view(B, N, L, 4, D)
+    gates = torch.sigmoid(F_linear(s.to(mm), w_sr, b_sr).float()).view(B, N, L, 2, D)
     scales = torch.sigmoid(mod[:, :, :, 0::2]).contiguous()  # [B, N, L, 2, D]
     x = ln_mod(a, mod[:, :, 0, 1], scales[:, :, 0, 0], a_eps, mm)
     for i in range(L):
         if gemm:
             qkvg = mps_gemm.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
         else:
-            qkvg = F.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
+            qkvg = F_linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
         o = token_attention(qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], mb, tb[i]).view(B, N, D)
         if gemm:
             mps_gemm.linear_residual(o, w_o[i], a, gates[:, :, i, 0])
@@ -245,9 +251,9 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
             if i + 1 < L:
                 x = ln_mod(a, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps, mm)
             continue
-        y = F.linear(o, w_o[i])
+        y = F_linear(o, w_o[i])
         x = resid_ln_mod(a, gates[:, :, i, 0], y, mod[:, :, i, 3], scales[:, :, i, 1], a_eps)
-        y = F.linear(swiglu(F.linear(x, w_h[i])), w_out[i])
+        y = F_linear(swiglu(F_linear(x, w_h[i])), w_out[i])
         if i + 1 < L:
             x = resid_ln_mod(a, gates[:, :, i, 1], y, mod[:, :, i + 1, 1], scales[:, :, i + 1, 0], a_eps)
         else:

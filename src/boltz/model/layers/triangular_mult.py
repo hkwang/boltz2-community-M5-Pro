@@ -6,7 +6,7 @@ from torch import Tensor, nn
 
 from boltz.model.layers import flashpairformer
 from boltz.model.layers import initialize as init
-from boltz.model.layers import mps_precision
+from boltz.model.layers import mps_precision, mps_split_gemm
 
 
 @torch.compiler.disable
@@ -81,6 +81,19 @@ def _kernel_or_none(**kwargs: object) -> Optional[Tensor]:
         return None
 
 
+def _split_ok(x: Tensor) -> bool:
+    return (
+        x.is_mps
+        and x.dtype == torch.float32
+        and x.dim() == 4
+        and x.shape[0] == 1
+        and x.shape[-1] == 128
+        and not torch.is_autocast_enabled("mps")
+        and not torch.is_grad_enabled()
+        and mps_split_gemm.enabled()
+    )
+
+
 class TriangleMultiplicationOutgoing(nn.Module):
     """TriangleMultiplicationOutgoing."""
 
@@ -152,6 +165,9 @@ class TriangleMultiplicationOutgoing(nn.Module):
             )
             if kernel_out is not None:
                 return kernel_out
+
+        if _split_ok(x):
+            return mps_split_gemm.triangle_mult(self, x, mask, outgoing=True)
 
         # Input gating: D -> D
         x = self.norm_in(x)
@@ -248,6 +264,9 @@ class TriangleMultiplicationIncoming(nn.Module):
             )
             if kernel_out is not None:
                 return kernel_out
+
+        if _split_ok(x):
+            return mps_split_gemm.triangle_mult(self, x, mask, outgoing=False)
 
         # Input gating: D -> D
         x = self.norm_in(x)

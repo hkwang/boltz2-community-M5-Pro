@@ -19,7 +19,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
-from boltz.model.layers import mps_precision
+from boltz.model.layers import mps_precision, mps_split_gemm
 from boltz.model.layers.triangular_attention.primitives import (
     Attention,
     LayerNorm,
@@ -144,6 +144,22 @@ class TriangleAttention(nn.Module):
             Output tensor of shape [*, I, J, C_in]
 
         """
+        if (
+            not use_kernels
+            and not use_flash_attn
+            and x.is_mps
+            and x.dtype == torch.float32
+            and x.dim() == 4
+            and x.shape[0] == 1
+            and x.shape[-1] == 128
+            and self.mha.c_hidden == 32
+            and self.mha.linear_g is not None
+            and not torch.is_autocast_enabled("mps")
+            and not torch.is_grad_enabled()
+            and mps_split_gemm.enabled()
+        ):
+            return mps_split_gemm.triangle_attention(self, x, mask)
+
         if mask is None:
             # [*, I, J]
             mask = x.new_ones(

@@ -71,7 +71,7 @@ template [[host_name("bias_prep_bf16")]] kernel void bias_prep<bfloat>(device co
 //            4..7 q strides (b,i,h,j), 8..11 k, 12..15 v, 16..19 out   [unit stride on d]
 // tb: fp32 [B,H,J,TJ] (x log2 e), mb: fp32 [B,I,TJ] (x log2 e)
 // ---------------------------------------------------------------------------------------------
-template <typename T, typename MT, int NSG, int BK, bool DB, int D = 32, bool GATE = false>
+template <typename T, typename MT, int NSG, int BK, bool DB, int D = 32, bool GATE = false, bool SPLIT = false>
 kernel void tri_attn(
     device const T* q [[buffer(0)]],
     device const T* k [[buffer(1)]],
@@ -81,6 +81,7 @@ kernel void tri_attn(
     device T* out [[buffer(5)]],
     constant long* P [[buffer(6)]],
     device const T* g [[buffer(7)]],
+    device half* olo [[buffer(8)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
@@ -292,7 +293,14 @@ kernel void tri_attn(
                 o0 /= 1.0f + exp(-float(gp[0]));
                 o1 /= 1.0f + exp(-float(gp[1]));
             }
-            *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(o0), T(o1));
+            if (SPLIT) {  // fp32-accurate split-fp16 output: hi into out (as half, same element strides), lo into olo
+                const long off = (orow - out) + c * 8;
+                const half h0 = half(o0), h1 = half(o1);
+                *(device half2*)((device half*)out + off) = half2(h0, h1);
+                *(device half2*)(olo + off) = half2(half(o0 - float(h0)), half(o1 - float(h1)));
+            } else {
+                *(device vec<T, 2>*)(orow + c * 8) = vec<T, 2>(T(o0), T(o1));
+            }
         }
     }
 }
@@ -301,7 +309,7 @@ kernel void tri_attn(
 template [[host_name("tri_attn_" TN "_" MTN "_" #NSG "_" #BK "_" #DB)]] \
 kernel void tri_attn<T, MT, NSG, BK, DB>( \
     device const T*, device const T*, device const T*, device const float*, device const float*, \
-    device T*, constant long*, device const T*, uint3, ushort, ushort, ushort);
+    device T*, constant long*, device const T*, device half*, uint3, ushort, ushort, ushort);
 
 // Token (single-row) attention with head dim 48 and a fused sigmoid output gate.
 #define INST_TOK(TN, T, MTN, MT, D) INST_TOKC(TN, T, MTN, MT, D, 4, 16) INST_TOKC(TN, T, MTN, MT, D, 2, 16) \
@@ -310,7 +318,7 @@ kernel void tri_attn<T, MT, NSG, BK, DB>( \
 template [[host_name("tok_attn_" TN "_" MTN "_" #D "_" #NSG "_" #BK)]] \
 kernel void tri_attn<T, MT, NSG, BK, false, D, true>( \
     device const T*, device const T*, device const T*, device const float*, device const float*, \
-    device T*, constant long*, device const T*, uint3, ushort, ushort, ushort);
+    device T*, constant long*, device const T*, device half*, uint3, ushort, ushort, ushort);
 
 #define INST_CFGS(TN, T, MTN, MT) \
 INST(TN, T, MTN, MT, 4, 16, 0) \
@@ -329,6 +337,10 @@ INST_TOK("f16", half, "f32", float, 48)
 INST_TOK("f16", half, "f16", half, 48)
 INST_TOK("f32", float, "f32", float, 48)
 INST_TOK("bf16", bfloat, "f32", float, 48)
+// Triangle attention with fused sigmoid gate and split-fp16 output (for the split-GEMM output projection)
+template [[host_name("tri_attn_gsplit_f32")]] kernel void tri_attn<float, float, 4, 16, false, 32, true, true>(
+    device const float*, device const float*, device const float*, device const float*, device const float*,
+    device float*, constant long*, device const float*, device half*, uint3, ushort, ushort, ushort);
 """
 
 _LIB = None
@@ -408,8 +420,32 @@ def tri_attention_fused(q, k, v, mask_bias, tri_bias, cfg=None, out_layout="jh")
     bq = nsg * 8
     nqb = (J + bq - 1) // bq
     fn = getattr(_lib(), f"tri_attn_{_DT[dt]}_{mt}_{nsg}_{bk}_{int(db)}")
-    fn(q, k, v, mb, tb, out, P, q, threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
+    fn(q, k, v, mb, tb, out, P, q, out, threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
     return out
+
+
+def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False):
+    """fp32 sigmoid(g) * attention, returned as split fp16 (hi, lo), each a contiguous [B, I, J, H*D] buffer.
+
+    q, k, v, g: fp32 [B, I, H, J, D] views (unit stride on D); biases as in tri_attention_fused.
+    transpose_out: write the result in [B, J, I, H*D] order instead (I == J).
+    """
+    B, I, H, J, D = q.shape
+    mt, nsg, bk, db = DEFAULT_CFG[torch.float32]
+    Jp = (J + bk - 1) // bk * bk
+    tbx = tri_bias.expand(B, 1, H, J, J)
+    tb = _prep_bias(tbx, B, H, J, J, Jp, (tbx.stride(0), tbx.stride(2), tbx.stride(3), tbx.stride(4)), q.device)
+    mbx = mask_bias.expand(B, I, 1, 1, J)
+    mb = _prep_bias(mbx, B, 1, I, J, Jp, (mbx.stride(0), 0, mbx.stride(1), mbx.stride(4)), q.device)
+    hi = torch.empty((B, I, J, H, D), device=q.device, dtype=torch.float16)
+    lo = torch.empty_like(hi)
+    hv = (hi.transpose(1, 2) if transpose_out else hi).transpose(-2, -3)
+    s4 = lambda t: list(t.stride()[:4])
+    P = [J, H, Jp, I] + s4(q) + s4(k) + s4(v) + s4(hv) + s4(g)
+    nqb = (J + nsg * 8 - 1) // (nsg * 8)
+    _lib().tri_attn_gsplit_f32(q, k, v, mb, tb, hi, P, g, lo,
+                               threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
+    return hi.view(B, I, J, H * D), lo.view(B, I, J, H * D)
 
 
 def prep_token_bias(bias, mask_bias, block=32):
@@ -451,7 +487,7 @@ def token_attention(q, k, v, g, mb, tb, mt=None, cfg=None):
         raise ValueError(f"bias key padding {Np} is not a multiple of the key block {bk}")
     nqb = (N + 8 * nsg - 1) // (8 * nsg)
     fn = getattr(_lib(), f"tok_attn_{_DT[dt]}_{mt}_{D}_{nsg}_{bk}")
-    fn(q, k, v, mb, tb, out, P, g, threads=(nqb * nsg * 32, H, B), group_size=(nsg * 32, 1, 1))
+    fn(q, k, v, mb, tb, out, P, g, out, threads=(nqb * nsg * 32, H, B), group_size=(nsg * 32, 1, 1))
     return out
 
 
