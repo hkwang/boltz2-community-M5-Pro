@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
 
-from boltz.model.layers import flashpairformer, initialize
+from boltz.model.layers import flashpairformer, initialize, mps_precision
 from boltz.model.layers.triangular_attention import mps_kernel
 from boltz.model.layers.triangular_attention.utils import (
     flatten_final_dims,
@@ -451,20 +451,27 @@ class Attention(nn.Module):
                 # q is pre-scaled (either by _prep_qkv when use_kernels=False,
                 # or by the fallback branch above), so pass scale=1.0 in SDPA.
                 o = _attention_sdpa(q, k, v, biases)
+            elif mps_precision.fp32_core(self, q):
+                # fp16 projections inside a bf16 trunk: attend in fp32
+                with torch.autocast("mps", enabled=False):
+                    o = _attention_core(q.float(), k.float(), v.float(), [b.float() for b in biases])
             else:
-                kargs = mps_kernel.as_kernel_args(q, k, v, biases)
-                if kargs is not None:
-                    o = mps_kernel.mps_tri_attention(*kargs)
-                    if q.dim() == 4:
-                        o = o.squeeze(0)
-                else:
-                    o = _attention(q, k, v, biases)
+                o = _attention_core(q, k, v, biases)
 
         o = o.transpose(-2, -3)
 
         o = self._wrap_up(o, q_x)
 
         return o
+
+
+def _attention_core(q, k, v, biases):  # noqa: ANN001, ANN202
+    """The Metal kernel on MPS when it applies, else the PyTorch path."""
+    kargs = mps_kernel.as_kernel_args(q, k, v, biases)
+    if kargs is None:
+        return _attention(q, k, v, biases)
+    o = mps_kernel.mps_tri_attention(*kargs)
+    return o.squeeze(0) if q.dim() == 4 else o
 
 
 def _trifast_attn(q, k, v, biases):

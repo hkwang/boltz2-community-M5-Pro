@@ -6,6 +6,7 @@ from torch import Tensor, nn
 
 from boltz.model.layers import flashpairformer
 from boltz.model.layers import initialize as init
+from boltz.model.layers import mps_precision
 
 
 @torch.compiler.disable
@@ -113,7 +114,9 @@ class TriangleMultiplicationOutgoing(nn.Module):
 
         init.final_init_(self.p_out.weight)
         init.gating_init_(self.g_out.weight)
+        self._mps_triangle_fp16 = mps_precision.triangle_fp16_requested()
 
+    @mps_precision.fp16_projections
     def forward(self, x: Tensor, mask: Tensor, use_kernels: bool = False) -> Tensor:
         """Perform a forward pass.
 
@@ -162,7 +165,11 @@ class TriangleMultiplicationOutgoing(nn.Module):
         a, b = torch.chunk(x.float(), 2, dim=-1)
 
         # Triangular projection
-        x = torch.einsum("bikd,bjkd->bijd", a, b)
+        if mps_precision.fp32_core(self, a):
+            with torch.autocast("mps", enabled=False):
+                x = torch.einsum("bikd,bjkd->bijd", a, b)
+        else:
+            x = torch.einsum("bikd,bjkd->bijd", a, b)
 
         # Output gating
         x = self.p_out(self.norm_out(x)) * self.g_out(x_in).sigmoid()
@@ -203,7 +210,9 @@ class TriangleMultiplicationIncoming(nn.Module):
 
         init.final_init_(self.p_out.weight)
         init.gating_init_(self.g_out.weight)
+        self._mps_triangle_fp16 = mps_precision.triangle_fp16_requested()
 
+    @mps_precision.fp16_projections
     def forward(self, x: Tensor, mask: Tensor, use_kernels: bool = False) -> Tensor:
         """Perform a forward pass.
 
@@ -252,7 +261,11 @@ class TriangleMultiplicationIncoming(nn.Module):
         a, b = torch.chunk(x.float(), 2, dim=-1)
 
         # Triangular projection
-        x = torch.einsum("bkid,bkjd->bijd", a, b)
+        if mps_precision.fp32_core(self, a):
+            with torch.autocast("mps", enabled=False):
+                x = torch.einsum("bkid,bkjd->bijd", a, b)
+        else:
+            x = torch.einsum("bkid,bkjd->bijd", a, b)
 
         # Output gating
         x = self.p_out(self.norm_out(x)) * self.g_out(x_in).sigmoid()

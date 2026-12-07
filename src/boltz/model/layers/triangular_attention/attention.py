@@ -19,6 +19,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
+from boltz.model.layers import mps_precision
 from boltz.model.layers.triangular_attention.primitives import (
     Attention,
     LayerNorm,
@@ -56,6 +57,8 @@ class TriangleAttention(nn.Module):
         self.mha = Attention(
             self.c_in, self.c_in, self.c_in, self.c_hidden, self.no_heads
         )
+        self._mps_triangle_fp16 = mps_precision.triangle_fp16_requested()
+        self.mha._mps_triangle_fp16 = self._mps_triangle_fp16
 
     @torch.jit.ignore
     def _chunk(
@@ -109,6 +112,7 @@ class TriangleAttention(nn.Module):
             _out=None,
         )
 
+    @mps_precision.fp16_projections
     def forward(
         self,
         x: torch.Tensor,
