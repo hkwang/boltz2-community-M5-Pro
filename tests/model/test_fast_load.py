@@ -99,3 +99,60 @@ def test_bulk_to_device_matches_to() -> None:
         assert torch.equal(got[k].cpu(), want[k]), k
     assert net.nonpersistent.device.type == "mps"
     net.to("mps")  # no-op afterwards
+
+
+def _build_deferred(tmp_path, key):  # noqa: ANN001, ANN202
+    with fast_load.count_init_draws() as count:
+        _Net()
+    fast_load.defer_counted(count.state, count.draws, tmp_path, key)
+    fast_load.finish_pending()
+    return count.draws
+
+
+def test_prestart_adopts_matching_record(tmp_path) -> None:  # noqa: ANN001
+    torch.manual_seed(7)
+    _Net()
+    want = torch.random.get_rng_state()
+
+    torch.manual_seed(7)
+    fast_load.prestart(tmp_path, "k")  # no record yet: no head start
+    assert fast_load._early is None
+    draws = _build_deferred(tmp_path, "k")
+    assert torch.equal(torch.random.get_rng_state(), want)
+
+    torch.manual_seed(7)
+    fast_load.prestart(tmp_path, "k")
+    assert fast_load._early is not None and fast_load._early[1] == draws
+    early = fast_load._early[2]
+    _build_deferred(tmp_path, "k")
+    assert fast_load._pending is None
+    assert early.result is not None  # the head-start replay was the one installed
+    assert torch.equal(torch.random.get_rng_state(), want)
+
+
+def test_prestart_stale_record_is_discarded(tmp_path) -> None:  # noqa: ANN001
+    import json
+
+    (tmp_path / "init_draws.json").write_text(json.dumps({"k": 12345}))
+    torch.manual_seed(3)
+    _Net()
+    want = torch.random.get_rng_state()
+    torch.manual_seed(3)
+    fast_load.prestart(tmp_path, "k")
+    draws = _build_deferred(tmp_path, "k")
+    assert torch.equal(torch.random.get_rng_state(), want)
+    assert json.loads((tmp_path / "init_draws.json").read_text())["k"] == draws
+
+    # head start from a different RNG state (seed changed after prestart): discarded too
+    torch.manual_seed(3)
+    fast_load.prestart(tmp_path, "k")
+    torch.manual_seed(3)
+    torch.rand(1)
+    _Net_state = torch.random.get_rng_state()
+    with fast_load.count_init_draws() as count:
+        _Net()
+    fast_load.defer_counted(count.state, count.draws, tmp_path, "k")
+    fast_load.finish_pending()
+    torch.random.set_rng_state(_Net_state)
+    _Net()
+    assert torch.equal(fast_load.advance_cpu_rng(_Net_state, count.draws), torch.random.get_rng_state())

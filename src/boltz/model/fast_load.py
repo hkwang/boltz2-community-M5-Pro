@@ -14,6 +14,7 @@ copies instead of one host-to-device copy per tensor (5k tensors on MPS).
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Optional
 
@@ -117,6 +118,53 @@ class DeferredDraws:
 
 
 _pending: Optional[DeferredDraws] = None
+_early: Optional[tuple] = None  # (key, draws, DeferredDraws) started before the model is built
+
+
+def _count_file(cache_dir) -> "os.PathLike":  # noqa: ANN001
+    import pathlib
+
+    return pathlib.Path(cache_dir) / "init_draws.json"
+
+
+def prestart(cache_dir, key: str) -> None:  # noqa: ANN001
+    """Start replaying the draw count recorded for ``key`` from the current CPU RNG state.
+
+    Only a head start: ``defer_counted`` adopts it if the model build later starts from the same state and
+    counts the same number of draws, and otherwise discards it, so a stale record changes nothing but time.
+    """
+    import json
+
+    global _early  # noqa: PLW0603
+    _early = None
+    try:
+        draws = int(json.loads(_count_file(cache_dir).read_text())[key])
+    except Exception:  # noqa: BLE001
+        return
+    _early = (key, draws, DeferredDraws(torch.random.get_rng_state(), draws))
+
+
+def defer_counted(state: torch.Tensor, draws: int, cache_dir=None, key: Optional[str] = None) -> None:  # noqa: ANN001
+    """``defer(state, draws)``, reusing a matching ``prestart`` replay; records the count for ``key``."""
+    global _early, _pending  # noqa: PLW0603
+    early, _early = _early, None
+    if early is not None and early[0] == key and early[1] == draws and torch.equal(early[2].state, state):
+        finish_pending()
+        _pending = early[2]
+    else:
+        defer(state, draws)
+    if cache_dir is not None and key is not None and (early is None or early[1] != draws):
+        import json
+
+        f = _count_file(cache_dir)
+        try:
+            d = json.loads(f.read_text()) if f.exists() else {}
+            d[key] = draws
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps(d))
+            tmp.replace(f)
+        except Exception:  # noqa: BLE001, S110
+            pass  # the record is only a head start
 
 
 def defer(state: torch.Tensor, draws: int) -> None:

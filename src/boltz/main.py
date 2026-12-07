@@ -1202,6 +1202,16 @@ def _set_rng_states(states: tuple) -> None:
     torch.random.set_rng_state(states[2])
 
 
+def _init_draws_key(checkpoint: Path) -> str:
+    """Identity of a model build for the recorded init-draw count (see fast_load.prestart)."""
+    import torch
+
+    from boltz import __version__
+
+    st = Path(checkpoint).stat()
+    return f"{Path(checkpoint).resolve()}|{st.st_size}|{st.st_mtime_ns}|{__version__}|{torch.__version__}"
+
+
 def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **kwargs):  # noqa: ANN001, ANN202, FBT001, FBT002
     """``model_cls.load_from_checkpoint`` with a strict load, optionally cached.
 
@@ -1232,7 +1242,11 @@ def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **k
         if not count.ok:  # some other draw interleaved: cannot replay in order
             _set_rng_states(before)
             return load()
-        fast_load.defer(count.state, count.draws)
+        try:
+            key = _init_draws_key(checkpoint)
+        except Exception:  # noqa: BLE001
+            key = None
+        fast_load.defer_counted(count.state, count.draws, Path(checkpoint).parent, key)
         return model
     st = Path(checkpoint).stat()
     key = (
@@ -1717,6 +1731,16 @@ def predict(  # noqa: C901, PLR0915, PLR0912
     # Set cache path
     cache = Path(cache).expanduser()
     cache.mkdir(parents=True, exist_ok=True)
+
+    if accelerator == "mps" and _MODEL_CACHE is None and model in ("boltz1", "boltz2"):
+        # Head start for the deferred model-init RNG draws (see _load_model); a stale record is discarded.
+        from boltz.model import fast_load
+
+        ckpt = Path(checkpoint).expanduser() if checkpoint is not None else cache / f"{model}_conf.ckpt"
+        try:
+            fast_load.prestart(ckpt.parent, _init_draws_key(ckpt))
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     # Get MSA server credentials from environment variables if not provided
     if use_msa_server:
