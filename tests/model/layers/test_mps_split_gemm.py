@@ -178,3 +178,22 @@ def test_attention_half_inputs(monkeypatch):
     assert not torch.equal(outs["0"], outs["1"])
     assert _rel(outs["1"], outs["0"]) < 2e-3
     assert _rel(outs["f16"], outs["0"]) < 4e-3
+
+
+@pytest.mark.parametrize("n", [37, 70])
+def test_pair_bias_ln_proj(n, monkeypatch):
+    """AttentionPairBias.proj_z (LayerNorm + head projection) fused into one fp32 kernel."""
+    from boltz.model.layers.attentionv2 import AttentionPairBias
+
+    m = _randomize(AttentionPairBias(c_s=64, c_z=128, num_heads=16)).to("mps").eval()
+    z = torch.randn(1, n, n, 128, device="mps")
+    with torch.no_grad():
+        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "0")
+        ref = m._pair_bias(z)
+        monkeypatch.setenv(mps_split_gemm.ENV_VAR, "1")
+        assert mps_split_gemm.ln_proj_ok(z, 16)
+        out = m._pair_bias(z)
+        cpu = m.cpu().proj_z(z.cpu())
+    assert out.shape == ref.shape == (1, 16, n, n)
+    e_fused, e_fp32 = _rel(out.cpu(), cpu), _rel(ref.cpu(), cpu)
+    assert e_fused < 4e-6 and e_fused < 4 * e_fp32 + 1e-7, (e_fused, e_fp32)

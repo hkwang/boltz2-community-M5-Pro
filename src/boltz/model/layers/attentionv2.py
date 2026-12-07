@@ -6,7 +6,7 @@ from einops.layers.torch import Rearrange
 from torch import Tensor, nn
 
 import boltz.model.layers.initialize as init
-from boltz.model.layers import mps_atom_attention
+from boltz.model.layers import mps_atom_attention, mps_split_gemm
 
 
 class AttentionPairBias(nn.Module):
@@ -61,6 +61,20 @@ class AttentionPairBias(nn.Module):
         self.proj_o = nn.Linear(c_s, c_s, bias=False)
         init.final_init_(self.proj_o.weight)
 
+    def _pair_bias(self, z: Tensor) -> Tensor:
+        """proj_z(z); on MPS with split GEMMs, LayerNorm + head projection in one fp32 kernel."""
+        if (
+            self.compute_pair_bias
+            and z.device.type == "mps"
+            and not torch.is_grad_enabled()
+            and mps_split_gemm.enabled()
+            and mps_split_gemm.ln_proj_ok(z, self.num_heads)
+            and self.proj_z[1].weight.dtype == torch.float32
+        ):
+            norm, lin = self.proj_z[0], self.proj_z[1]
+            return mps_split_gemm.ln_proj_heads(z, norm.weight, norm.bias, norm.eps, lin.weight)
+        return self.proj_z(z)
+
     def forward(
         self,
         s: Tensor,
@@ -94,7 +108,7 @@ class AttentionPairBias(nn.Module):
         k = self.proj_k(k_in).view(B, -1, self.num_heads, self.head_dim)
         v = self.proj_v(k_in).view(B, -1, self.num_heads, self.head_dim)
 
-        bias = self.proj_z(z)
+        bias = self._pair_bias(z)
         bias = (bias if multiplicity == 1 else bias.repeat_interleave(multiplicity, 0))
 
         g = self.proj_g(s).sigmoid()

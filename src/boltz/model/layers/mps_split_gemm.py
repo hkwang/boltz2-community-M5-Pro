@@ -135,6 +135,31 @@ kernel void ln_split128_tri(device const float* x [[buffer(0)]], device const fl
     if (lane < 4) tb[((long)lane * P[4] + a) * P[5] + bb] = t[lane] * 1.4426950408889634f;
 }
 
+// Pair-bias projection: out[h][row] = LN(x[row]) . Wp[h] for h < H (fp32 throughout; no normalized rows are
+// written). Rows as in ln_split128 (P: 0 D=128, 1 a stride, 2 b stride, 3 B, 4 A, 5 H).
+kernel void ln_proj128(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                       device const float* b [[buffer(2)]], device const float* wp [[buffer(3)]],
+                       device float* out [[buffer(4)]], constant long* P [[buffer(5)]], constant float& eps [[buffer(6)]],
+                       uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    const long row = (long)tg * 8 + sg;
+    const long R = P[3] * P[4];
+    if (row >= R) return;
+    const long a = row / P[3], bb = row - a * P[3];
+    const float4 v = *(device const float4*)(x + a * P[1] + bb * P[2] + lane * 4);
+    const float mean = simd_sum(v.x + v.y + v.z + v.w) * (1.0f / 128.0f);
+    const float4 d = v - mean;
+    const float rstd = rsqrt(simd_sum(dot(d, d)) * (1.0f / 128.0f) + eps);
+    const float4 y = d * rstd * *(device const float4*)(w + lane * 4) + *(device const float4*)(b + lane * 4);
+    const int H = (int)P[5];
+    float mine = 0.0f;
+    for (int h = 0; h < H; ++h) {
+        const float t = simd_sum(dot(y, *(device const float4*)(wp + h * 128 + lane * 4)));
+        if (lane == h) mine = t;
+    }
+    if (lane < H) out[(long)lane * R + row] = mine;
+}
+
 // Y[M, N] = X W^T (+ bias), X and W split. P: 0 M, 1 N, 2 K, 3 has_bias, 4 T (row transpose, 0 = off), 5 add residual Rz
 template <int BM, int BN>
 kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
@@ -483,6 +508,28 @@ def ln_split_tri(x3: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps
     _lib().ln_split128_tri(x3, weight, bias, hi, lo, _p([D, x3.stride(0), x3.stride(1), Bn, A, jp]), float(eps),
                            wt, tb, threads=(((R + 7) // 8) * 256, 1, 1), group_size=(256, 1, 1))
     return hi, lo, tb
+
+
+def ln_proj_heads(z: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float, wp: torch.Tensor):
+    """fp32 [1, A, B, 128] -> [1, H, A, B]: LayerNorm (affine) then a bias-free projection to H <= 32 heads,
+    in one pass over z (the pair-bias ``proj_z`` of AttentionPairBias)."""
+    _, A, Bn, D = z.shape
+    H = wp.shape[0]
+    x3 = z[0]
+    out = torch.empty((1, H, A, Bn), device=z.device, dtype=torch.float32)
+    _lib().ln_proj128(x3, weight, bias, wp, out, [D, x3.stride(0), x3.stride(1), Bn, A, H], float(eps),
+                      threads=(((A * Bn + 7) // 8) * 256, 1, 1), group_size=(256, 1, 1))
+    return out
+
+
+LN_PROJ_ENV_VAR = "BOLTZ_MPS_LN_PROJ"  # fused pair-bias LayerNorm + head projection (default on)
+
+
+def ln_proj_ok(z: torch.Tensor, H: int) -> bool:
+    if os.environ.get(LN_PROJ_ENV_VAR, "1").strip().lower() in ("0", "off", "false"):
+        return False
+    return (z.dim() == 4 and z.shape[0] == 1 and z.dtype == torch.float32 and z.device.type == "mps"
+            and H <= 32 and _ln128_ok(z[0]))
 
 
 def _ln128_ok(x3: torch.Tensor) -> bool:
