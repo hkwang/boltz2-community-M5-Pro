@@ -225,6 +225,9 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
     B, N, D = a.shape
     tb, mb = bm
     gemm = mps_gemm.supported(mm) and _gemm_ok()
+    from boltz.model.layers import mps_split_gemm as _sg
+
+    tok_attn = _sg.token_attention_ct if _sg.token_attention_ct_ok(mm, dh, tb) else token_attention
     F_linear = F.linear
     if mm == torch.float32:
         from boltz.model.layers import mps_split_gemm
@@ -251,7 +254,7 @@ def _layers_metal(meta: tuple, w: tuple, a: Tensor, s: Tensor, bm: tuple) -> Ten
             qkvg = mps_gemm.linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
         else:
             qkvg = F_linear(x, w_qkvg[i], b_qkvg[i]).view(B, N, 4, H, dh)
-        o = token_attention(qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], mb, tb[i]).view(B, N, D)
+        o = tok_attn(qkvg[:, :, 0], qkvg[:, :, 1], qkvg[:, :, 2], qkvg[:, :, 3], mb, tb[i]).view(B, N, D)
         if gemm:
             mps_gemm.linear_residual(o, w_o[i], a, gates[:, :, i, 0])
             x = ln_mod(a, mod[:, :, i, 3], scales[:, :, i, 1], a_eps, mm)

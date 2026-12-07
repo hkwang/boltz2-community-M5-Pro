@@ -475,13 +475,14 @@ def prep_token_bias(bias, mask_bias, block=32):
 
     bias:      [L, B, H, N, N] per-layer pair bias (any float dtype / strides)
     mask_bias: [B, N] additive key mask (e.g. -inf * (1 - mask))
-    Returns (tb fp32 [L, B, H, N, Np], mb fp32 [B, 1, Np]), x log2(e), keys zero padded to Np.
+    Returns (tb fp32 [L, B, H, N, Np], mb fp32 [B, 1, Np]), x log2(e), keys padded to Np (tb 0, mb -1e30).
     """
     L, B, H, N, _ = bias.shape
     Np = (N + block - 1) // block * block
     tb = bias.new_zeros((L, B, H, N, Np), dtype=torch.float32)
     tb[..., :N] = bias.float() * _LOG2E
-    mb = mask_bias.new_zeros((B, 1, Np), dtype=torch.float32)
+    # keys past N: -1e30 (the tensor-op kernel relies on it; the simdgroup kernel masks them itself)
+    mb = mask_bias.new_full((B, 1, Np), -1.0e30, dtype=torch.float32)
     mb[:, 0, :N] = mask_bias.float() * _LOG2E
     return tb.contiguous(), mb
 

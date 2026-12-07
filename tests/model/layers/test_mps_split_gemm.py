@@ -218,3 +218,26 @@ def test_triangle_attention_tensor_op_core(cls, n, monkeypatch):
         with torch.inference_mode():  # inference tensors carry no version counter
             assert _rel(m(x.clone(), mask.clone()).cpu(), cpu) == pytest.approx(errs["1"], rel=1e-3)
     assert errs["1"] < 2e-3 and errs["1"] < 1.5 * errs["0"], errs
+
+
+@pytest.mark.parametrize("n", [37, 130])
+def test_token_attention_tensor_op(n):
+    """fp16 token attention on tensor ops matches the simdgroup kernel's accuracy against an fp32 reference."""
+    from boltz.model.layers.triangular_attention import mps_kernel as K
+
+    torch.manual_seed(0)
+    H, dh = 16, 48
+    qkvg = (torch.randn(1, n, 4, H, dh, device="mps") * 0.5).half()
+    q, k, v, g = (qkvg[:, :, i] for i in range(4))
+    bias = torch.randn(1, 1, H, n, n, device="mps")
+    maskb = -1e9 * (torch.rand(1, n, device="mps") < 0.1).float()
+    tb, mb = K.prep_token_bias(bias, maskb)
+    assert mps_split_gemm.token_attention_ct_ok(torch.float16, dh, tb[0])
+    out = mps_split_gemm.token_attention_ct(q, k, v, g, mb, tb[0])
+    old = K.token_attention(q, k, v, g, mb, tb[0])
+    qf, kf, vf, gf = (x.float() for x in (q, k, v, g))
+    s = torch.einsum("bihd,bjhd->bhij", qf, kf) + bias[0] + maskb[:, None, None, :]
+    ref = torch.einsum("bhij,bjhd->bihd", s.softmax(-1), vf) * torch.sigmoid(gf)
+    e_new, e_old = _rel(out.float().cpu(), ref.cpu()), _rel(old.float().cpu(), ref.cpu())
+    assert out.shape == old.shape and out.dtype == torch.float16
+    assert e_new < 1e-3 and e_new < 1.5 * e_old + 1e-5, (e_new, e_old)

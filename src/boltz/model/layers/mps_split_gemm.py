@@ -771,6 +771,26 @@ def tri_attention_ct(q, k, v, g, mb, tb, transpose_out=False, write_lo=False):  
     return hi.view(B, I, J, H * D), lo.view(B, I, J, H * D)
 
 
+TOK_TC_ENV_VAR = "BOLTZ_MPS_TOK_TC"  # tensor-op token attention for fp16 q/k/v/g (default on)
+
+
+def token_attention_ct_ok(dtype: torch.dtype, head_dim: int, tb: torch.Tensor) -> bool:
+    return (dtype == torch.float16 and head_dim == 48 and tb.device.type == "mps" and tb.shape[-1] % 32 == 0
+            and os.environ.get(TOK_TC_ENV_VAR, "1").strip().lower() not in ("0", "off", "false") and available())
+
+
+def token_attention_ct(q, k, v, g, mb, tb):  # noqa: ANN001, ANN201
+    """mps_kernel.token_attention for fp16 [B, N, H, 48] q/k/v/g on tensor ops (mb padded with -1e30 past N)."""
+    B, N, H, D = q.shape
+    Np = tb.shape[-1]
+    out = torch.empty((B, N, H, D), device=q.device, dtype=torch.float16)
+    s4 = lambda t: [t.stride(0), 0, t.stride(2), t.stride(1)]  # noqa: E731  (b, i, h, j)
+    P = [N, H, Np, 1] + s4(q) + s4(k) + s4(v) + s4(out) + s4(g) + [0]
+    _lib().tok_attn_ct_48(q, k, v, mb, tb, out, P, g, out, threads=(((N + 63) // 64) * 128, H, B),
+                          group_size=(128, 1, 1))
+    return out
+
+
 def gemm_swiglu(xs, ws, cfg=None):  # noqa: ANN001, ANN201
     xh, xl = xs
     wh, wl = ws
