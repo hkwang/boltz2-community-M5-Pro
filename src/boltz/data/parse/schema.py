@@ -904,6 +904,30 @@ def _normalize_polymer_residue_name(name: str) -> str:
     return "MET" if name == "MSE" else name
 
 
+def _standard_residue_atoms(res_name, components, mol_dir, unk_chirality) -> list[tuple]:  # noqa: ANN001
+    """(name, element, charge, reference coords, chirality) of a standard residue's atoms."""
+    ref_mol = get_mol(res_name, components, mol_dir)
+    ref_mol = AllChem.RemoveHs(ref_mol, sanitize=False)
+    ref_conformer = get_conformer(ref_mol)
+
+    # Only use reference atoms set in constants, always in the same order
+    ref_name_to_atom = {a.GetProp("name"): a for a in ref_mol.GetAtoms()}
+    out = []
+    for atom_name in const.ref_atoms[res_name]:
+        ref_atom = ref_name_to_atom[atom_name]
+        pos = ref_conformer.GetAtomPosition(ref_atom.GetIdx())
+        out.append(
+            (
+                ref_atom.GetProp("name"),
+                ref_atom.GetAtomicNum(),
+                ref_atom.GetFormalCharge(),
+                (pos.x, pos.y, pos.z),
+                const.chirality_type_ids.get(str(ref_atom.GetChiralTag()), unk_chirality),
+            )
+        )
+    return out
+
+
 def parse_polymer(
     sequence: list[str],
     raw_sequence: str,
@@ -946,6 +970,7 @@ def parse_polymer(
 
     # Get coordinates and masks
     parsed = []
+    ref_atoms_by_type: dict[str, list[tuple]] = {}
     for res_idx, res_name in enumerate(sequence):
         res_corrected = _normalize_polymer_residue_name(res_name)
 
@@ -961,45 +986,26 @@ def parse_polymer(
             parsed.append(residue)
             continue
 
-        # Load ref residue
-        ref_mol = get_mol(res_corrected, components, mol_dir)
-        ref_mol = AllChem.RemoveHs(ref_mol, sanitize=False)
-        ref_conformer = get_conformer(ref_mol)
-
-        # Only use reference atoms set in constants
-        ref_name_to_atom = {a.GetProp("name"): a for a in ref_mol.GetAtoms()}
-        ref_atoms = [ref_name_to_atom[a] for a in const.ref_atoms[res_corrected]]
-
-        # Iterate, always in the same order
-        atoms: list[ParsedAtom] = []
-
-        for ref_atom in ref_atoms:
-            # Get atom name
-            atom_name = ref_atom.GetProp("name")
-            idx = ref_atom.GetIdx()
-
-            # Get conformer coordinates
-            ref_coords = ref_conformer.GetAtomPosition(idx)
-            ref_coords = (ref_coords.x, ref_coords.y, ref_coords.z)
-
-            # Set 0 coordinate
-            atom_is_present = True
-            coords = (0, 0, 0)
-
-            # Add atom to list
-            atoms.append(
-                ParsedAtom(
-                    name=atom_name,
-                    element=ref_atom.GetAtomicNum(),
-                    charge=ref_atom.GetFormalCharge(),
-                    coords=coords,
-                    conformer=ref_coords,
-                    is_present=atom_is_present,
-                    chirality=const.chirality_type_ids.get(
-                        str(ref_atom.GetChiralTag()), unk_chirality
-                    ),
-                )
+        # Reference atoms depend only on the residue type: compute them once
+        # per type (get_conformer and RemoveHs cost ~1.5 ms per residue).
+        ref_atom_data = ref_atoms_by_type.get(res_corrected)
+        if ref_atom_data is None:
+            ref_atom_data = _standard_residue_atoms(
+                res_corrected, components, mol_dir, unk_chirality
             )
+            ref_atoms_by_type[res_corrected] = ref_atom_data
+        atoms: list[ParsedAtom] = [
+            ParsedAtom(
+                name=name,
+                element=element,
+                charge=charge,
+                coords=(0, 0, 0),
+                conformer=ref_coords,
+                is_present=True,
+                chirality=chirality,
+            )
+            for name, element, charge, ref_coords, chirality in ref_atom_data
+        ]
 
         atom_center = const.res_to_center_atom_id[res_corrected]
         atom_disto = const.res_to_disto_atom_id[res_corrected]
