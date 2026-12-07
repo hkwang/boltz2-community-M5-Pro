@@ -68,19 +68,20 @@ kernel void gemm(device T* X [[buffer(0)]],
             }
         }
         h.store(mat(Y, N, M).slice(n0, m0));
-    } else {                 // A += G * (XW^T)
-        const long sa = P[3], sg = P[5];
+    } else {                 // A += G * (XW^T); A is a contiguous [M, N] fp32 view (row stride N)
+        const long sg = P[5];
+        auto tA = tensor<device float, ext2, tensor_inline>(A, ext2(N, M));
+        auto r = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), float>();
+        r.load(tA.slice(n0, m0));
 #pragma unroll
         for (uint16_t i = 0; i < c.get_capacity(); ++i) {
             if (c.is_valid_element(i)) {
                 auto idx = c.get_multidimensional_index(i);
                 const int n = n0 + idx[0], m = m0 + idx[1];
-                if (n < N && m < M) {
-                    const long o = (long)m * sa + n;
-                    A[o] = fma(G[(long)m * sg + n], c[i], A[o]);
-                }
+                if (n < N && m < M) r[i] = fma(G[(long)m * sg + n], c[i], r[i]);
             }
         }
+        r.store(tA.slice(n0, m0));
     }
 }
 
@@ -109,18 +110,16 @@ kernel void gemm_swiglu(device T* X [[buffer(0)]],
     op.run(mX, w1, c1);
     op.run(mX, w2, c2);
     op.run(mX, w3, c3);
+    auto y = op.template get_destination_cooperative_tensor<decltype(mX), decltype(w1), T>();
 #pragma unroll
     for (uint16_t i = 0; i < c1.get_capacity(); ++i) {
         if (c1.is_valid_element(i)) {
-            auto idx = c1.get_multidimensional_index(i);
-            const int n = n0 + idx[0], m = m0 + idx[1];
-            if (n < N && m < M) {
-                // round each projection to T first, like the unfused PyTorch path
-                const float h1 = float(T(c1[i])), h2 = float(T(c2[i])), h3 = float(T(c3[i]));
-                Y[(long)m * N + n] = T(h1 * (h2 / (1.0f + exp(-h2))) * h3);
-            }
+            // round each projection to T first, like the unfused PyTorch path
+            const float h1 = float(T(c1[i])), h2 = float(T(c2[i])), h3 = float(T(c3[i]));
+            y[i] = T(h1 * (h2 / (1.0f + exp(-h2))) * h3);
         }
     }
+    y.store(mat(Y, N, M).slice(n0, m0));
 }
 
 #define INST(TN, T, BM, BN, NSG) \
@@ -191,6 +190,8 @@ def linear_residual(x, w, a, gate, cfg=None):  # noqa: ANN001, ANN201
     M, K = x2.shape
     N = w.shape[0]
     a2 = a.view(-1, N)  # residual stream: must be row-collapsible (it is contiguous)
+    if a2.stride(0) != N:
+        raise ValueError("residual stream must be a contiguous [M, N] view")
     g2 = gate.reshape(-1, N)  # a strided view when the leading dims collapse, else a copy
     if a2.stride(1) != 1 or g2.stride(1) != 1:
         raise ValueError("last dim must be contiguous")
