@@ -6,6 +6,7 @@ from einops.layers.torch import Rearrange
 from torch import Tensor, nn
 
 import boltz.model.layers.initialize as init
+from boltz.model.layers import mps_atom_attention
 
 
 class AttentionPairBias(nn.Module):
@@ -94,7 +95,7 @@ class AttentionPairBias(nn.Module):
         v = self.proj_v(k_in).view(B, -1, self.num_heads, self.head_dim)
 
         bias = self.proj_z(z)
-        bias = bias.repeat_interleave(multiplicity, 0)
+        bias = (bias if multiplicity == 1 else bias.repeat_interleave(multiplicity, 0))
 
         g = self.proj_g(s).sigmoid()
 
@@ -113,6 +114,19 @@ class AttentionPairBias(nn.Module):
                 scale=self.head_dim ** -0.5,
             )
             o = o.transpose(1, 2)
+        elif (
+            k_in is not s
+            and mps_atom_attention.enabled()
+            and mps_atom_attention.eligible(
+                q, k, v, bias, mask, g.view(B, -1, self.num_heads, self.head_dim)
+            )
+        ):
+            # Windowed atom attention: fused kernel computes g * attention.
+            o = mps_atom_attention.atom_attention(
+                q, k, v, bias, mask,
+                g.view(B, -1, self.num_heads, self.head_dim), self.inf,
+            )
+            return self.proj_o(o.reshape(B, -1, self.c_s))
         else:
             with torch.autocast(q.device.type, enabled=False):
                 # Compute attention weights

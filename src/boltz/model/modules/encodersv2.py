@@ -467,16 +467,16 @@ class AtomAttentionEncoder(Module):
 
         if self.structure_prediction:
             # only here the multiplicity kicks in because we use the different positions r
-            q = q.repeat_interleave(multiplicity, 0)
+            q = (q if multiplicity == 1 else q.repeat_interleave(multiplicity, 0))
             r_to_q = self.r_to_q_trans(r)
             q = q + r_to_q
 
         c = (
-            c.repeat_interleave(multiplicity, 0)
+            (c if multiplicity == 1 else c.repeat_interleave(multiplicity, 0))
             if conditioning_cache is None
             else conditioning_cache.repeat_conditioning(c, multiplicity)
         )
-        atom_mask = atom_mask.repeat_interleave(multiplicity, 0)
+        atom_mask = (atom_mask if multiplicity == 1 else atom_mask.repeat_interleave(multiplicity, 0))
 
         q = self.atom_encoder(
             q=q,
@@ -491,7 +491,7 @@ class AtomAttentionEncoder(Module):
         with torch.autocast(q.device.type, enabled=False):
             q_to_a = self.atom_to_token_trans(q).float()
             atom_to_token = feats["atom_to_token"].float()
-            atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
+            atom_to_token = (atom_to_token if multiplicity == 1 else atom_to_token.repeat_interleave(multiplicity, 0))
             atom_to_token_mean = atom_to_token / (
                 atom_to_token.sum(dim=1, keepdim=True) + 1e-6
             )
@@ -554,14 +554,14 @@ class AtomAttentionDecoder(Module):
     ):
         with torch.autocast(a.device.type, enabled=False):
             atom_to_token = feats["atom_to_token"].float()
-            atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0)
+            atom_to_token = (atom_to_token if multiplicity == 1 else atom_to_token.repeat_interleave(multiplicity, 0))
 
             a_to_q = self.a_to_q_trans(a.float())
             a_to_q = torch.bmm(atom_to_token, a_to_q)
 
         q = q + a_to_q.to(q)
         atom_mask = feats["atom_pad_mask"]  # Bool['b m'],
-        atom_mask = atom_mask.repeat_interleave(multiplicity, 0)
+        atom_mask = (atom_mask if multiplicity == 1 else atom_mask.repeat_interleave(multiplicity, 0))
 
         q = self.atom_decoder(
             q=q,
