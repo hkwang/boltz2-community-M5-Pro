@@ -341,6 +341,13 @@ INST_TOK("bf16", bfloat, "f32", float, 48)
 template [[host_name("tri_attn_gsplit_f32")]] kernel void tri_attn<float, float, 4, 16, false, 32, true, true>(
     device const float*, device const float*, device const float*, device const float*, device const float*,
     device float*, constant long*, device const float*, device half*, uint3, ushort, ushort, ushort);
+// fp16 q/k/v/g inputs (BOLTZ_MPS_ATTN_HALF): fp32 or fp16 simdgroup matrices, fp32 softmax and accumulation
+template [[host_name("tri_attn_gsplit_f16_f32")]] kernel void tri_attn<half, float, 4, 16, false, 32, true, true>(
+    device const half*, device const half*, device const half*, device const float*, device const float*,
+    device half*, constant long*, device const half*, device half*, uint3, ushort, ushort, ushort);
+template [[host_name("tri_attn_gsplit_f16_f16")]] kernel void tri_attn<half, half, 4, 16, false, 32, true, true>(
+    device const half*, device const half*, device const half*, device const float*, device const float*,
+    device half*, constant long*, device const half*, device half*, uint3, ushort, ushort, ushort);
 """
 
 _LIB = None
@@ -431,11 +438,12 @@ def key_pad(J: int) -> int:
 
 
 def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=False, write_lo=True,
-                              tri_bias_prepped=None):
+                              tri_bias_prepped=None, half_mt="f32"):
     """fp32 sigmoid(g) * attention, returned as split fp16 (hi, lo), each a contiguous [B, I, J, H*D] buffer.
 
     q, k, v, g: fp32 [B, I, H, J, D] views (unit stride on D); biases as in tri_attention_fused.
     transpose_out: write the result in [B, J, I, H*D] order instead (I == J).
+    q, k, v, g may also be fp16 (simdgroup matrices in half_mt: "f32" or "f16"; softmax and accumulation fp32).
     tri_bias_prepped: instead of tri_bias, a contiguous fp32 [B, H, J, key_pad(J)] tensor already scaled
     by log2(e) and zero padded on the key axis.
     """
@@ -456,7 +464,8 @@ def tri_attention_gated_split(q, k, v, g, mask_bias, tri_bias, transpose_out=Fal
     s4 = lambda t: list(t.stride()[:4])
     P = [J, H, Jp, I] + s4(q) + s4(k) + s4(v) + s4(hv) + s4(g) + [int(write_lo)]
     nqb = (J + nsg * 8 - 1) // (nsg * 8)
-    _lib().tri_attn_gsplit_f32(q, k, v, mb, tb, hi, P, g, lo,
+    fn = _lib().tri_attn_gsplit_f32 if q.dtype == torch.float32 else getattr(_lib(), f"tri_attn_gsplit_f16_{half_mt}")
+    fn(q, k, v, mb, tb, hi, P, g, lo,
                                threads=(nqb * nsg * 32, I * H, B), group_size=(nsg * 32, 1, 1))
     return hi.view(B, I, J, H * D), lo.view(B, I, J, H * D)
 

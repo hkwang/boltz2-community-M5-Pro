@@ -155,3 +155,26 @@ def test_single_product_mode_close_to_fp32(which, monkeypatch):
         out = m(*args)
     err = _rel(out.cpu(), ref.cpu())
     assert 1e-6 < err < 5e-3, err  # visibly reduced precision, but fp16-level
+
+
+def test_attention_half_inputs(monkeypatch):
+    """fp16 q/k/v/g into the attention core: never by default in fp32-accurate mode, default with TERMS=1,
+    and close to the fp32-input path (the fp16 GEMM operands dominate the error)."""
+    monkeypatch.delenv(mps_split_gemm.ATTN_HALF_ENV_VAR, raising=False)
+    monkeypatch.delenv(mps_split_gemm.TERMS_ENV_VAR, raising=False)
+    assert mps_split_gemm._attn_half() == ""
+    monkeypatch.setenv(mps_split_gemm.TERMS_ENV_VAR, "1")
+    assert mps_split_gemm._attn_half() == "f32"
+    n = 50
+    m = _randomize(TriangleAttentionStartingNode(128, 32, 4, inf=1e9)).to("mps").eval()
+    x = torch.randn(1, n, n, 128, device="mps")
+    mask = (torch.rand(1, n, n, device="mps") > 0.1).float()
+    monkeypatch.setenv(mps_split_gemm.ENV_VAR, "1")
+    with torch.no_grad():
+        outs = {}
+        for v in ("0", "1", "f16"):
+            monkeypatch.setenv(mps_split_gemm.ATTN_HALF_ENV_VAR, v)
+            outs[v] = m(x, mask).cpu()
+    assert not torch.equal(outs["0"], outs["1"])
+    assert _rel(outs["1"], outs["0"]) < 2e-3
+    assert _rel(outs["f16"], outs["0"]) < 4e-3

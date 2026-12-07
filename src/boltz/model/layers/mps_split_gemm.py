@@ -186,6 +186,30 @@ kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
     }
 }
 
+// Y[M, N] = X W^T as fp16 (plain row order, no bias/residual). P as gemm_split.
+template <int BM, int BN>
+kernel void gemm_split_h(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
+                         device half* Wh [[buffer(2)]], device half* Wl [[buffer(3)]],
+                         device half* Y [[buffer(4)]], constant long* P [[buffer(5)]],
+                         uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int M = (int)P[0], N = (int)P[1], K = (int)P[2];
+    auto tXh = mat(Xh, K, M); auto tXl = mat(Xl, K, M); auto tWh = mat(Wh, K, N); auto tWl = mat(Wl, K, N);
+    constexpr auto d = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+                                           matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d, execution_simdgroups<4>> op;
+    const int m0 = tgid.y * BM, n0 = tgid.x * BN;
+    auto xh = tXh.slice(0, m0); auto xl = tXl.slice(0, m0); auto wh = tWh.slice(0, n0); auto wl = tWl.slice(0, n0);
+    auto c = op.template get_destination_cooperative_tensor<decltype(xh), decltype(wh), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = 0.0f;
+    if (P[7]) { op.run(xl, wh, c); op.run(xh, wl, c); } op.run(xh, wh, c);
+    auto y = op.template get_destination_cooperative_tensor<decltype(xh), decltype(wh), half>();
+#pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) y[i] = half(c[i]);
+    y.store(mat(Y, N, M).slice(n0, m0));
+}
+template [[host_name("gemm_split_h_64_64")]] kernel void gemm_split_h<64, 64>(device half*, device half*, device half*, device half*, device half*, constant long*, uint2);
+
 // H[M, F] = silu(X W1^T) * (X W2^T) with W = [W1; W2] ([2F, K]); output split. P: 0 M, 1 F, 2 K
 template <int BM, int BN>
 kernel void gemm_swiglu_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1)]],
@@ -499,6 +523,30 @@ def gemm(xs, ws, bias=None, cfg=None, row_transpose=0, residual=None):  # noqa: 
     return y
 
 
+def gemm_h(xs, ws):  # noqa: ANN001, ANN201
+    """fp16 [M, N] = X W^T (split operands, fp32 accumulation, one final rounding to fp16)."""
+    xh, xl = xs
+    wh, wl = ws
+    M, K = xh.shape
+    N = wh.shape[0]
+    y = torch.empty((M, N), device=xh.device, dtype=torch.float16)
+    _lib().gemm_split_h_64_64(xh, xl, wh, wl, y, _p([M, N, K]), **_grid(M, N, 64, 64))
+    return y
+
+
+# fp16 q/k/v/g into the triangle attention core (softmax and accumulation stay fp32). Default on only in
+# single-product mode (BOLTZ_MPS_SPLIT_TERMS=1), whose fp16 GEMM operands already dominate the error
+# (5.98e-4 -> 6.06e-4 rel at N=274); BOLTZ_MPS_ATTN_HALF=0 turns it off, =f16 also uses fp16 simdgroup matrices.
+ATTN_HALF_ENV_VAR = "BOLTZ_MPS_ATTN_HALF"
+
+
+def _attn_half() -> str:
+    """'' (off), 'f32' (fp16 inputs, fp32 simdgroup matrices) or 'f16' (fp16 matrices too)."""
+    default = "f32" if _p([])[7] == 0 else "0"
+    v = os.environ.get(ATTN_HALF_ENV_VAR, default).strip().lower()
+    return {"1": "f32", "f32": "f32", "f16": "f16"}.get(v, "")
+
+
 def gemm_swiglu(xs, ws, cfg=None):  # noqa: ANN001, ANN201
     xh, xl = xs
     wh, wl = ws
@@ -600,9 +648,10 @@ def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001
     HD = H * Dh
     mask_bias = module.inf * (mv[..., :, None, None, :] - 1)
     x3 = xv[0]
+    half_mt = _attn_half() if H == 4 and _ln128_ok(x3) else ""
     if H == 4 and _ln128_ok(x3):  # triangle bias from the LayerNorm kernel; q/k/v/g GEMM exactly 4 * 128 wide
         xh, xl, tb = ln_split_tri(x3, ln.weight, ln.bias, ln.eps, wtri, mps_kernel.key_pad(N))
-        y = gemm((xh, xl), win4)  # [R, 4 * HD]
+        y = gemm_h((xh, xl), win4) if half_mt else gemm((xh, xl), win4)  # [R, 4 * HD]
         tri_bias, tb_prepped = None, tb
     else:
         xs = ln_split(x3, ln.weight, ln.bias, ln.eps)
@@ -612,7 +661,7 @@ def triangle_attention(module, x, mask, residual: bool = False):  # noqa: ANN001
     q, k, v, g = (y5[..., i * HD:(i + 1) * HD].unflatten(-1, (H, Dh)).transpose(-2, -3) for i in range(4))
     hh, hl = mps_kernel.tri_attention_gated_split(
         q, k, v, g, mask_bias, tri_bias, transpose_out=not module.starting, write_lo=_p([])[7] == 1,
-        tri_bias_prepped=tb_prepped,
+        tri_bias_prepped=tb_prepped, half_mt=half_mt or "f32",
     )
     hh, hl = hh.view(R, HD), hl.view(R, HD)
     res = None
