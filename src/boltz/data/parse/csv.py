@@ -2,7 +2,6 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-import pandas as pd
 
 from boltz.data import const
 from boltz.data.types import MSA, MSADeletion, MSAResidue, MSASequence
@@ -37,6 +36,7 @@ def _parse_csv(
     keep_paired_duplicates: bool,
 ) -> MSA:
     """Parse CSV records with the caller's paired-sequence duplicate policy."""
+    import pandas as pd  # lazy: ~0.2 s at start-up, only needed for CSV MSAs
     from pandas._libs.parsers import STR_NA_VALUES
 
     # Pandas 3.1 applies NA filtering after converters. Preserve sequence text

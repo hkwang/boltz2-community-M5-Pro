@@ -1277,6 +1277,21 @@ def _load_model(model_cls, checkpoint: Path, defer_init_draws: bool = False, **k
 
 
 @functools.cache
+def _warm_boltz2_data() -> None:
+    """Import the Boltz-2 data module and compile numba's typed dict (background thread)."""
+    try:
+        import numba
+
+        import boltz.data.module.inferencev2  # noqa: F401
+
+        numba.typed.Dict.empty(
+            key_type=numba.types.Tuple([numba.types.int64, numba.types.int64, numba.types.int64]),
+            value_type=numba.types.int64,
+        )
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
 def _keep_on_device_strategy():  # noqa: ANN202
     """Single-device strategy class whose teardown leaves the model on the device.
 
@@ -1627,8 +1642,16 @@ def predict(  # noqa: C901, PLR0915, PLR0912
 
     from boltz.data import const
     from boltz.data.module.inference import BoltzInferenceDataModule
-    from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
     from boltz.data.types import Manifest
+
+    if accelerator == "mps":
+        # The Boltz-2 data module pulls in numba (import + cached-kernel load, and a
+        # typed-dict compile on first use: ~0.25 s). Nothing needs it until the data
+        # module is built, so warm it in the background while inputs are processed
+        # and the checkpoint loads. Importers below block on the module lock.
+        import threading
+
+        threading.Thread(target=_warm_boltz2_data, daemon=True).start()
     from boltz.data.write.writer import (
         BoltzAffinityWriter,
         BoltzWriter,
@@ -1984,6 +2007,8 @@ def predict(  # noqa: C901, PLR0915, PLR0912
 
         # Create data module
         if model == "boltz2":
+            from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
+
             in_process = _in_process_loading(
                 num_workers, len(processed.manifest.records), batch_size
             )
@@ -2114,6 +2139,8 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             data_dir=processed.targets_dir,
             output_dir=out_dir / "predictions",
         )
+
+        from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
 
         in_process = _in_process_loading(
             num_workers, len(manifest_filtered.records), 1

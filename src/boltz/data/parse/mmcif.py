@@ -9,7 +9,6 @@ import numpy as np
 from rdkit import rdBase
 from rdkit.Chem import AllChem
 from rdkit.Chem.rdchem import Mol
-from sklearn.neighbors import KDTree
 
 from boltz.data import const
 from boltz.data.mol import load_molecules
@@ -347,7 +346,10 @@ def _compute_interfaces(atom_data: np.ndarray, chain_data: np.ndarray) -> np.nda
     coords = coords[mask]
     chain_ids = chain_ids[mask]
 
-    # Compute the distance matrix
+    # Compute the distance matrix (sklearn is imported lazily: it costs ~0.4 s at
+    # start-up and is only needed when parsing structures with interfaces)
+    from sklearn.neighbors import KDTree
+
     tree = KDTree(coords, metric="euclidean")
     query = tree.query_radius(coords, const.atom_interface_cutoff)
 
