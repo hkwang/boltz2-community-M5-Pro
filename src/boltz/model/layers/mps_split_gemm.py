@@ -231,18 +231,18 @@ kernel void gemm_swiglu_split(device half* Xh [[buffer(0)]], device half* Xl [[b
     for (uint16_t i = 0; i < c1.get_capacity(); ++i) if (c1.is_valid_element(i)) { c1[i] = 0.0f; c2[i] = 0.0f; }
     if (P[7]) { op.run(xl, w1h, c1); op.run(xh, w1l, c1); op.run(xl, w2h, c2); op.run(xh, w2l, c2); }
     op.run(xh, w1h, c1); op.run(xh, w2h, c2);
+    auto yh = op.template get_destination_cooperative_tensor<decltype(xh), decltype(w1h), half>();
+    auto yl = op.template get_destination_cooperative_tensor<decltype(xh), decltype(w1h), half>();
 #pragma unroll
     for (uint16_t i = 0; i < c1.get_capacity(); ++i) {
         if (c1.is_valid_element(i)) {
-            auto idx = c1.get_multidimensional_index(i);
-            const int n = n0 + idx[0], m = m0 + idx[1];
-            if (n < F && m < M) {
-                const float a = c1[i];
-                const float y = (a / (1.0f + exp(-a))) * c2[i];
-                half h = half(y); long o = (long)m * F + n; Hh[o] = h; if (P[7]) Hl[o] = half(y - float(h));
-            }
+            const float a = c1[i];
+            const float y = (a / (1.0f + exp(-a))) * c2[i];
+            const half h = half(y); yh[i] = h; yl[i] = half(y - float(h));
         }
     }
+    yh.store(mat(Hh, F, M).slice(n0, m0));
+    if (P[7]) yl.store(mat(Hl, F, M).slice(n0, m0));
 }
 
 
@@ -270,17 +270,18 @@ kernel void gate_in_cm(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
     for (uint16_t i = 0; i < cp.get_capacity(); ++i) if (cp.is_valid_element(i)) { cp[i] = 0.0f; cg[i] = 0.0f; }
     if (P[7]) { op.run(wpl, xh, cp); op.run(wph, xl, cp); op.run(wgl, xh, cg); op.run(wgh, xl, cg); }
     op.run(wph, xh, cp); op.run(wgh, xh, cg);
+    auto yh = op.template get_destination_cooperative_tensor<decltype(wph), decltype(xh), half>();
+    auto yl = op.template get_destination_cooperative_tensor<decltype(wph), decltype(xh), half>();
 #pragma unroll
     for (uint16_t i = 0; i < cp.get_capacity(); ++i) {
         if (cp.is_valid_element(i)) {
-            auto idx = cp.get_multidimensional_index(i);
-            const int m = x0 + idx[0], n = w0 + idx[1];
-            if (n < F && m < M) {
-                const float y = cp[i] * (1.0f / (1.0f + exp(-cg[i]))) * mask[m];
-                half h = half(y); long o = (long)n * M + m; Gh[o] = h; if (P[7]) Gl[o] = half(y - float(h));
-            }
+            const int m = x0 + cp.get_multidimensional_index(i)[0];
+            const float y = cp[i] * (1.0f / (1.0f + exp(-cg[i]))) * (m < M ? mask[m] : 0.0f);
+            const half h = half(y); yh[i] = h; yl[i] = half(y - float(h));
         }
     }
+    yh.store(mat(Gh, M, F).slice(x0, w0));
+    if (P[7]) yl.store(mat(Gl, M, F).slice(x0, w0));
 }
 
 // contract: for channel c (grid z), C[c][i*N + j] = sum_k A_c . B_c with A = G[c], B = G[D + c] ([N*N] each).
