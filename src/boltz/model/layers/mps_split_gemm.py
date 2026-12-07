@@ -25,6 +25,14 @@ import weakref
 import torch
 
 ENV_VAR = "BOLTZ_MPS_SPLIT_GEMM"
+# Experimental: BOLTZ_MPS_SPLIT_TERMS=1 keeps only hi*hi (fp16 operands, fp32 accumulation) -- NOT fp32-accurate.
+TERMS_ENV_VAR = "BOLTZ_MPS_SPLIT_TERMS"
+
+
+def _p(params: list) -> list:
+    """Kernel parameter array; slot 7 selects 3 products (fp32-accurate) or 1 (fp16 operands)."""
+    three = os.environ.get(TERMS_ENV_VAR, "3").strip() != "1"
+    return list(params) + [0] * (7 - len(params)) + [int(three)]
 
 _SRC = r"""
 #include <metal_stdlib>
@@ -96,7 +104,7 @@ kernel void gemm_split(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
     auto c = op.template get_destination_cooperative_tensor<decltype(xh), decltype(wh), float>();
 #pragma unroll
     for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = 0.0f;
-    op.run(xl, wh, c); op.run(xh, wl, c); op.run(xh, wh, c);
+    if (P[7]) { op.run(xl, wh, c); op.run(xh, wl, c); } op.run(xh, wh, c);
     const bool hb = P[3] != 0;
 #pragma unroll
     for (uint16_t i = 0; i < c.get_capacity(); ++i) {
@@ -132,8 +140,8 @@ kernel void gemm_swiglu_split(device half* Xh [[buffer(0)]], device half* Xl [[b
     auto c2 = op.template get_destination_cooperative_tensor<decltype(xh), decltype(w1h), float>();
 #pragma unroll
     for (uint16_t i = 0; i < c1.get_capacity(); ++i) if (c1.is_valid_element(i)) { c1[i] = 0.0f; c2[i] = 0.0f; }
-    op.run(xl, w1h, c1); op.run(xh, w1l, c1); op.run(xh, w1h, c1);
-    op.run(xl, w2h, c2); op.run(xh, w2l, c2); op.run(xh, w2h, c2);
+    if (P[7]) { op.run(xl, w1h, c1); op.run(xh, w1l, c1); op.run(xl, w2h, c2); op.run(xh, w2l, c2); }
+    op.run(xh, w1h, c1); op.run(xh, w2h, c2);
 #pragma unroll
     for (uint16_t i = 0; i < c1.get_capacity(); ++i) {
         if (c1.is_valid_element(i)) {
@@ -171,8 +179,8 @@ kernel void gate_in_cm(device half* Xh [[buffer(0)]], device half* Xl [[buffer(1
     auto cg = op.template get_destination_cooperative_tensor<decltype(wph), decltype(xh), float>();
 #pragma unroll
     for (uint16_t i = 0; i < cp.get_capacity(); ++i) if (cp.is_valid_element(i)) { cp[i] = 0.0f; cg[i] = 0.0f; }
-    op.run(wpl, xh, cp); op.run(wph, xl, cp); op.run(wph, xh, cp);
-    op.run(wgl, xh, cg); op.run(wgh, xl, cg); op.run(wgh, xh, cg);
+    if (P[7]) { op.run(wpl, xh, cp); op.run(wph, xl, cp); op.run(wgl, xh, cg); op.run(wgh, xl, cg); }
+    op.run(wph, xh, cp); op.run(wgh, xh, cg);
 #pragma unroll
     for (uint16_t i = 0; i < cp.get_capacity(); ++i) {
         if (cp.is_valid_element(i)) {
@@ -206,7 +214,7 @@ kernel void tri_contract(device half* Gh [[buffer(0)]], device half* Gl [[buffer
     auto c = op.template get_destination_cooperative_tensor<decltype(a_h), decltype(b_h), float>();
 #pragma unroll
     for (uint16_t i = 0; i < c.get_capacity(); ++i) if (c.is_valid_element(i)) c[i] = 0.0f;
-    op.run(a_l, b_h, c); op.run(a_h, b_l, c); op.run(a_h, b_h, c);
+    if (P[7]) { op.run(a_l, b_h, c); op.run(a_h, b_l, c); } op.run(a_h, b_h, c);
     device float* out = C + tgid.z * NN;
 #pragma unroll
     for (uint16_t i = 0; i < c.get_capacity(); ++i) {
@@ -273,8 +281,8 @@ kernel void gate_out(device half* Ah [[buffer(0)]], device half* Al [[buffer(1)]
     auto cg = op.template get_destination_cooperative_tensor<decltype(ah), decltype(wph), float>();
 #pragma unroll
     for (uint16_t i = 0; i < cp.get_capacity(); ++i) if (cp.is_valid_element(i)) { cp[i] = 0.0f; cg[i] = 0.0f; }
-    op.run(al, wph, cp); op.run(ah, wpl, cp); op.run(ah, wph, cp);
-    op.run(xl, wgh, cg); op.run(xh, wgl, cg); op.run(xh, wgh, cg);
+    if (P[7]) { op.run(al, wph, cp); op.run(ah, wpl, cp); op.run(xl, wgh, cg); op.run(xh, wgl, cg); }
+    op.run(ah, wph, cp); op.run(xh, wgh, cg);
 #pragma unroll
     for (uint16_t i = 0; i < cp.get_capacity(); ++i) {
         if (cp.is_valid_element(i)) {
@@ -400,7 +408,7 @@ def gemm(xs, ws, bias=None, cfg=None, row_transpose=0, residual=None):  # noqa: 
     y = torch.empty((M, N), device=xh.device, dtype=torch.float32)
     getattr(_lib(), f"gemm_split_{bm}_{bn}")(
         xh, xl, wh, wl, y, bias if bias is not None else y,
-        [M, N, K, int(bias is not None), int(row_transpose), int(residual is not None)],
+        _p([M, N, K, int(bias is not None), int(row_transpose), int(residual is not None)]),
         residual if residual is not None else y, **_grid(M, N, bm, bn)
     )
     return y
@@ -414,7 +422,7 @@ def gemm_swiglu(xs, ws, cfg=None):  # noqa: ANN001, ANN201
     bm, bn = cfg or CFG["swiglu"]
     hh = torch.empty((M, F), device=xh.device, dtype=torch.float16)
     hl = torch.empty_like(hh)
-    getattr(_lib(), f"gemm_swiglu_split_{bm}_{bn}")(xh, xl, wh, wl, hh, hl, [M, F, K], **_grid(M, F, bm, bn))
+    getattr(_lib(), f"gemm_swiglu_split_{bm}_{bn}")(xh, xl, wh, wl, hh, hl, _p([M, F, K]), **_grid(M, F, bm, bn))
     return hh, hl
 
 
@@ -462,19 +470,19 @@ def triangle_mult(module, x, mask, outgoing: bool, residual: bool = False):  # n
     gh = torch.empty((F, R), device=x.device, dtype=torch.float16)
     gl = torch.empty_like(gh)
     m = mask.reshape(R).to(torch.float32).contiguous()
-    lib.gate_in_cm_64_64(xs[0], xs[1], win[0], win[1], gh, gl, m, [R, F, D],
+    lib.gate_in_cm_64_64(xs[0], xs[1], win[0], win[1], gh, gl, m, _p([R, F, D]),
                          threads=(((R + 63) // 64) * 128, (F + 63) // 64, 1), group_size=(128, 1, 1))
     c = torch.empty((D, R), device=x.device, dtype=torch.float32)
     fn = lib.tri_contract_out if outgoing else lib.tri_contract_in
     t = (N + 63) // 64
-    fn(gh, gl, c, [N, D], threads=(t * 128, t, D), group_size=(128, 1, 1))
+    fn(gh, gl, c, _p([N, D]), threads=(t * 128, t, D), group_size=(128, 1, 1))
     hs_h = torch.empty((R, D), device=x.device, dtype=torch.float16)
     hs_l = torch.empty_like(hs_h)
     lib.ln_cm_split(c, module.norm_out.weight, module.norm_out.bias, hs_h, hs_l, R, float(module.norm_out.eps),
                     threads=(((R + 31) // 32) * 128, 1, 1), group_size=(128, 1, 1))
     wout = _split_cat(module, ("p_out", "g_out"))
     y = torch.empty((R, D), device=x.device, dtype=torch.float32)
-    lib.gate_out_64_64(hs_h, hs_l, xs[0], xs[1], wout[0], wout[1], y, [R, D, D, int(residual)], x2 if residual else y,
+    lib.gate_out_64_64(hs_h, hs_l, xs[0], xs[1], wout[0], wout[1], y, _p([R, D, D, int(residual)]), x2 if residual else y,
                        threads=(((D + 63) // 64) * 128, (R + 63) // 64, 1), group_size=(128, 1, 1))
     return y.view(B, N, N, D)
 
