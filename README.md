@@ -6,6 +6,7 @@ Community-maintained fork of [Boltz](https://github.com/jwohlwend/boltz) with bu
 
 **Compatibility:**
 - Apple Silicon (MPS) support: `boltz predict --accelerator mps` ([#1](https://github.com/Novel-Therapeutics/boltz-community/pull/1))
+- Faster inference on Apple M5 GPUs (branch `mps-perf`): custom Metal kernels and a warm server mode make a cold fp32 prediction 3.8–3.9× faster than stock on an M5 Pro. See [Faster inference on Apple M5](#faster-inference-on-apple-m5)
 - Intel GPU (XPU) support: `boltz predict --accelerator xpu`. Thanks to [@UniversalBasicInc](https://github.com/Novel-Therapeutics/boltz-community/pull/20).
 - Added `boltz-fix-macos-libomp` to fix `OMP: Error #15` on macOS: it points the duplicate `libomp.dylib` copies bundled by torch and scikit-learn at one runtime, instead of the unsafe `KMP_DUPLICATE_LIB_OK=TRUE` ([#15](https://github.com/Novel-Therapeutics/boltz-community/pull/15), thanks to [@fnachon](https://github.com/fnachon))
 - Dependency pins relaxed from `==` to `>=`
@@ -244,7 +245,40 @@ On Macs with Apple Silicon, you can run inference on the GPU via MPS:
 boltz predict input.yaml --accelerator mps --use_msa_server
 ```
 
-MPS mode automatically uses float32 precision and single-device execution. Performance is slower than CUDA but significantly faster than CPU.
+MPS mode automatically uses float32 precision and single-device execution. On most Macs it is slower than CUDA but much faster than the CPU. On an M5, the `mps-perf` branch closes most of that gap (next section).
+
+#### Faster inference on Apple M5
+
+The `mps-perf` branch makes Boltz-2 several times faster on the GPU of an Apple M5 Pro without lowering its numerical precision. Most of the gain comes from replacing groups of PyTorch operations with custom Metal kernels that do several steps in one pass and keep intermediate values on the chip. These cover triangle attention, triangle multiplication, the pair-bias projection, the diffusion transformer and atom attention. The branch also makes start-up faster and removes the pauses in which the CPU waited for the GPU at every diffusion step.
+
+The M5 GPU has dedicated matrix units, which Metal 4 exposes as tensor operations, but they only multiply 16-bit numbers. To use them without losing fp32 accuracy, each fp32 number is split into a high and a low fp16 part, and every product is assembled from three fp16 products summed in fp32. The measured error, 3.1e-7 relative, matches PyTorch's own fp32 matrix multiplication on the same GPU, and the three passes still finish sooner than one pass through the general-purpose cores. Softmax, normalisation and attention scores are computed in exact fp32 kernels.
+
+| Target | Stock Boltz-2 | `mps-perf`, cold run | `mps-perf`, warm request | Speed-up (cold / warm) |
+|---|---|---|---|---|
+| PD-L1 with a ligand (257 residues) | 56.3 s | 14.7 s | 12.4 s | 3.8× / 4.6× |
+| 123-residue protein with galactose | 29.7 s | 7.6 s | 5.1 s | 3.9× / 5.8× |
+
+Each time is the median of three runs on an M5 Pro (18-core CPU, 24 GB) with macOS 26.7.1, PyTorch 2.15.0 and Python 3.12, plugged in and in high-power mode. All runs used one seed, three recycling passes, 200 sampling steps and one diffusion sample, and stock and `mps-perf` were timed back to back in the same session. A cold run is one complete `boltz predict` in a fresh process, including about 2.4 s for starting Python and loading the weights. For comparison, an NVIDIA A100 takes about 60 s on the PD-L1 target, so on that target the laptop finishes roughly four times sooner.
+
+The predicted structures barely change. Compared with the structure stock Boltz-2 produces from the same seed, the Cα positions differ by about 6e-5 Å on the smaller target and never more than 0.002 Å across 20 seeds; on the PD-L1 target the difference stays below 7e-5 Å. On five complexes with known crystal structures it stays at or below 1e-4 Å, and no seed changed fold. A chemical bond is about 1.5 Å long.
+
+To run the fastest fp32 mode, set these variables before calling `boltz predict`:
+
+```
+export BOLTZ_MPS_SPLIT_GEMM=1 BOLTZ_MPS_GPU_SVD=1 BOLTZ_FUSED_DENOISER=fp32 BOLTZ_DENOISER_CACHE=on
+boltz predict input.yaml --accelerator mps
+```
+
+If you predict many structures, start a server once so that later predictions skip start-up. The server loads the model and then answers ordinary `boltz predict` commands that find it through `BOLTZ_SERVER`. Its outputs are byte-identical to a cold run. The first request to a new server pays some one-time setup and is slower than the rest.
+
+```
+boltz serve --socket /tmp/boltz.sock &        # with the same variables set
+BOLTZ_SERVER=/tmp/boltz.sock boltz predict input.yaml --accelerator mps
+```
+
+Two opt-in modes trade a little precision for more speed. With `BOLTZ_FUSED_DENOISER=fp16` the diffusion transformer multiplies in fp16 while the trunk stays fp32 (11.9 s and 5.7 s cold). With `BOLTZ_MPS_SPLIT_TERMS=1` as well, every split matrix multiplication keeps only its high-by-high product, which amounts to rounding its inputs to fp16 while still accumulating in fp32 (8.6 s and 4.9 s cold, 6.6 s and 2.8 s warm). These times come from an earlier session in which the fp32 mode measured 15.3 s and 7.7 s. In both modes the Cα difference from stock on the same seed stays below 0.5 Å, and no seed changed fold.
+
+The kernels have only been tested on an M5 Pro. If the split matrix-multiplication kernels fail to compile, for example on an older chip or macOS version, that mode turns itself off and Boltz uses PyTorch's own fp32 code instead. The other kernels have not been checked on other chips. The full measurements, including the accuracy tests and the record of each change, are in the benchmark report that accompanies this branch.
 
 Several wheels (torch, scikit-learn) bundle their own copy of `libomp.dylib`, and
 loading more than one OpenMP runtime into the same process crashes with an `OMP:
